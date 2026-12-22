@@ -329,7 +329,9 @@ int register_node(const char *uuid, proxy_type_t ptype, const char *phost, uint1
                   char *url_out, size_t url_len);
 char *generate_uuid(void);
 int file_read_all(const char *path, char **out, size_t *len);
+int file_write_all(const char *path, const char *data, size_t len);
 int file_append_line(const char *path, const char *line);
+int mkdir_p(const char *path, mode_t mode);
 int is_ip_blocked(const char *uuid, const char *ver, const char *arch,
                   proxy_type_t ptype, const char *phost, uint16_t pport);
 int get_bw_stats(const char *uuid, proxy_type_t ptype, const char *phost, uint16_t pport,

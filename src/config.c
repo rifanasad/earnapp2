@@ -17,7 +17,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+#include <strings.h>
+#include <ctype.h>
 
 /* ---- defaults if the endpoint is unreachable (documented webos values) ---- */
 static void config_defaults(sdk_config_t *cfg) {
@@ -35,6 +36,26 @@ static void config_defaults(sdk_config_t *cfg) {
     cfg->loaded = 0;
 }
 
+/* Parse durations like "10m", "3h", "24h", "5m", "600s", "2d" into ms. */
+static long parse_duration_ms(const char *s) {
+    if (!s || !s[0]) return 0;
+    char *end = NULL;
+    double val = strtod(s, &end);
+    if (end == s || val <= 0) return 0;
+    while (*end == ' ') end++;
+    double mult;
+    if (*end == '\0' || strcasecmp(end, "ms") == 0) mult = 1.0;
+    else if (strcasecmp(end, "s") == 0) mult = 1000.0;
+    else if (strcasecmp(end, "m") == 0) mult = 60000.0;
+    else if (strcasecmp(end, "h") == 0) mult = 3600000.0;
+    else if (strcasecmp(end, "d") == 0) mult = 86400000.0;
+    else return 0;
+    double ms = val * mult;
+    if (ms < 1000.0) ms = 1000.0;
+    if (ms > 7.0 * 86400000.0) ms = 7.0 * 86400000.0;
+    return (long)ms;
+}
+
 /* ---- sdk_config ---- */
 
 int config_fetch(sdk_config_t *cfg, const char *appid, const char *ver) {
@@ -42,7 +63,7 @@ int config_fetch(sdk_config_t *cfg, const char *appid, const char *ver) {
     config_defaults(cfg);
     if (!appid || !ver) return -1;
 
-    tls_ctx_t *ctx = tls_ctx_create(0, 0);
+    tls_ctx_t *ctx = tls_ctx_create(1, 0);
     if (!ctx) return -1;
     tls_conn_t *conn = tls_connect_sni(ctx, "clientsdk.bright-sdk.com",
                                        "clientsdk.bright-sdk.com", 443, 15);
@@ -55,128 +76,141 @@ int config_fetch(sdk_config_t *cfg, const char *appid, const char *ver) {
         tls_close(conn); tls_ctx_free(ctx); return -1;
     }
 
-    http_resp_t resp;
-    buf_init(&resp.headers, 2048);
-    buf_init(&resp.body, 8192);
+    http_resp_t resp = {0};
     int rc = http_request(conn, "GET", path, "clientsdk.bright-sdk.com",
                           "application/json", NULL, 0, EAPP_UA, &resp);
     tls_close(conn);
     tls_ctx_free(ctx);
     if (rc != 0 || resp.status_code != 200) {
+        log_warn("config_fetch: sdk_config status=%d rc=%d, using defaults",
+                 resp.status_code, rc);
         http_resp_free(&resp);
-        log_warn("config_fetch: sdk_config status=%d, using defaults", resp.status_code);
         return -1;
     }
 
-    if (resp.body.len > 0) {
-        resp.body.data[resp.body.len] = '\0';
-    }
     json_value_t *root = json_parse(resp.body.data ? resp.body.data : "{}");
     http_resp_free(&resp);
     if (!root) { log_warn("config_fetch: parse failed, using defaults"); return -1; }
 
     json_value_t *sh = json_get_object(root, "sharing");
     if (sh) {
-        long v;
-        if ((v = json_get_int(sh, "monitor_heartbeat_interval")) > 0)
-            cfg->monitor_heartbeat_interval = v;
-        if ((v = json_get_int(sh, "slaves_limit")) > 0)
-            cfg->slaves_limit = (int)v;
-        if ((v = json_get_int(sh, "active_limit")) > 0)
-            cfg->active_limit = (int)v;
+        double v;
+        v = json_get_number(sh, "monitor_heartbeat_interval", 0);
+        if (v >= 1000 && v <= 86400000 * 7.0)
+            cfg->monitor_heartbeat_interval = (long)v;
+        v = json_get_number(sh, "slaves_limit", 0);
+        if (v >= 1 && v <= 1000) cfg->slaves_limit = (int)v;
+        v = json_get_number(sh, "active_limit", 0);
+        if (v >= 1 && v <= 1000) cfg->active_limit = (int)v;
 
         json_value_t *ai = json_get_object(sh, "activity_intervals");
         if (ai) {
-            const char *master = json_get_string(ai, "master");
-            long ms = 0;
-            if (master && strcmp(master, "10m") == 0) ms = 600000;
-            else if (master && strcmp(master, "3h") == 0) ms = 10800000;
-            else if (master && strcmp(master, "24h") == 0) ms = 86400000;
-            else if (master && strcmp(master, "5m") == 0) ms = 300000;
-            if (ms > 0) cfg->activity_interval_ms = ms;
+            /* Role-specific intervals; keep the master interval policy
+             * (most frequent heartbeat) and fall back through other roles. */
+            const char *roles[] = { "master", "agent", "slave" };
+            for (size_t r = 0; r < sizeof(roles) / sizeof(roles[0]); r++) {
+                const char *s = json_get_string(ai, roles[r]);
+                long ms = parse_duration_ms(s);
+                if (ms > 0) { cfg->activity_interval_ms = ms; break; }
+            }
         }
     }
 
     json_value_t *im = json_get_object(root, "idle_metrics");
     if (im) {
-        int v;
-        if ((v = json_get_int(im, "max_cpu_usage")) > 0) cfg->max_cpu_usage = v;
-        if ((v = json_get_int(im, "max_mem_usage")) > 0) cfg->max_mem_usage = v;
-        long b;
-        if ((b = json_get_int(im, "min_battery")) > 0 && b < 100) cfg->min_battery = (double)b / 100.0;
-        if ((v = json_get_int(im, "idle_timeout")) > 0) cfg->idle_timeout = v;
-        if ((v = json_get_int(im, "not_idle_timeout")) > 0) cfg->not_idle_timeout = v;
+        double v;
+        v = json_get_number(im, "max_cpu_usage", 0);
+        if (v > 0 && v <= 100) cfg->max_cpu_usage = (int)v;
+        v = json_get_number(im, "max_mem_usage", 0);
+        if (v > 0 && v <= 100) cfg->max_mem_usage = (int)v;
+        v = json_get_number(im, "min_battery", -1);
+        if (v > 0 && v <= 1.0) cfg->min_battery = v;
+        else if (v > 1.0 && v <= 100.0) cfg->min_battery = v / 100.0;
+        v = json_get_number(im, "idle_timeout", 0);
+        if (v > 0 && v <= 86400) cfg->idle_timeout = (int)v;
+        v = json_get_number(im, "not_idle_timeout", 0);
+        if (v > 0 && v <= 86400) cfg->not_idle_timeout = (int)v;
     }
 
     cfg->loaded = 1;
+    status_configure(cfg->max_cpu_usage, cfg->max_mem_usage, cfg->min_battery);
     json_free(root);
-    log_info("config: sdk_config ok heartbeat=%ldms activity=%ldms slaves=%d active=%d cpu<%d%% mem<%d%%",
+    log_info("config: sdk_config ok heartbeat=%ldms activity=%ldms slaves=%d active=%d cpu<%d%% mem<%d%% battery>=%.2f",
              cfg->monitor_heartbeat_interval, cfg->activity_interval_ms,
              cfg->slaves_limit, cfg->active_limit,
-             cfg->max_cpu_usage, cfg->max_mem_usage);
+             cfg->max_cpu_usage, cfg->max_mem_usage, cfg->min_battery);
     return 0;
 }
 
 /* ---- cloud_config (unsigned base64-shift) ---- */
 
+static int b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
 /* Faithful reimplementation of the SDK's util.decode_base64_shift:
- * rotate the last 3 characters before any '=' padding to the front. */
+ * rotate the last 3 characters before any '=' padding to the front, then
+ * decode standard base64. Rejects malformed input instead of silently
+ * skipping invalid characters. */
 char *config_decode_cloud(const char *b64) {
     if (!b64 || !b64[0]) return NULL;
-    size_t n = strlen(b64);
-    if (n < 4) return NULL;
+
+    /* Strip whitespace first so padding/shift positions are not skewed. */
+    size_t in_len = strlen(b64);
+    char *clean = malloc(in_len + 1);
+    if (!clean) return NULL;
+    size_t n = 0;
+    for (size_t i = 0; i < in_len; i++) {
+        unsigned char c = (unsigned char)b64[i];
+        if (c == '\n' || c == '\r' || c == ' ' || c == '\t') continue;
+        clean[n++] = (char)c;
+    }
+    clean[n] = '\0';
+    if (n < 4) { free(clean); return NULL; }
+
+    const char *eq = strchr(clean, '=');
+    size_t e = eq ? (size_t)(eq - clean) : n;
+    if (e < 3) { free(clean); return NULL; }
 
     char *s = malloc(n + 1);
-    if (!s) return NULL;
+    if (!s) { free(clean); return NULL; }
+    /* chars [e-3,e) move to the front, then [0,e-3), then any padding */
+    memcpy(s, clean + (e - 3), 3);
+    memcpy(s + 3, clean, e - 3);
+    if (e < n) memcpy(s + e, clean + e, n - e);
+    s[n] = '\0';
+    free(clean);
 
-    const char *eq = strchr(b64, '=');
-    if (!eq) {
-        /* no padding: last 3 chars move to the front */
-        memcpy(s, b64 + (n - 3), 3);
-        memcpy(s + 3, b64, n - 3);
-        s[n] = '\0';
-    } else {
-        size_t e = (size_t)(eq - b64);
-        if (e < 3) { free(s); return NULL; }
-        /* chars [e-3,e) move to the front, then [0,e-3), then the padding */
-        memcpy(s, b64 + (e - 3), 3);
-        memcpy(s + 3, b64, e - 3);
-        memcpy(s + 3 + (e - 3), b64 + e, n - e + 1);
+    if (n % 4 != 0) { free(s); return NULL; }
+
+    size_t pad = 0;
+    if (n >= 1 && s[n - 1] == '=') pad++;
+    if (n >= 2 && s[n - 2] == '=') pad++;
+    if (pad > 2) { free(s); return NULL; }
+    size_t data_chars = n - pad;
+
+    /* Validate alphabet and padding placement. */
+    for (size_t i = 0; i < data_chars; i++) {
+        if (s[i] == '=' || b64_val((unsigned char)s[i]) < 0) { free(s); return NULL; }
     }
+    for (size_t i = data_chars; i < n; i++) {
+        if (s[i] != '=') { free(s); return NULL; }
+    }
+    if (data_chars % 4 == 1) { free(s); return NULL; }
 
-    /* strip whitespace so the decoder never sees an invalid char */
-    size_t w = 0;
-    for (size_t i = 0; s[i]; i++)
-        if (s[i] != '\n' && s[i] != '\r' && s[i] != ' ' && s[i] != '\t')
-            s[w++] = s[i];
-    s[w] = '\0';
-
-    if (w % 4) { free(s); return NULL; }
-
-    size_t out_len = (w / 4) * 3;
-    if (w >= 1 && s[w-1] == '=') out_len--;
-    if (w >= 2 && s[w-2] == '=') out_len--;
-
-    unsigned char *out = malloc(out_len + 1);
+    size_t out_cap = (n / 4) * 3;
+    unsigned char *out = malloc(out_cap + 1);
     if (!out) { free(s); return NULL; }
-
-    static const int dec[256] = {
-        /* minimal base64 table, filled at runtime below on first use */
-    };
-    (void)dec;
-
-    /* portable decoder without depending on external libs */
-    int T[256];
-    for (int i = 0; i < 256; i++) T[i] = -1;
-    const char *alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    for (int i = 0; i < 64; i++) T[(unsigned char)alpha[i]] = i;
 
     size_t o = 0;
     int quad[4], qn = 0;
-    for (size_t i = 0; i < w; i++) {
-        int c = T[(unsigned char)s[i]];
-        if (c < 0) continue;
-        quad[qn++] = c;
+    for (size_t i = 0; i < data_chars; i++) {
+        quad[qn++] = b64_val((unsigned char)s[i]);
         if (qn == 4) {
             out[o++] = (unsigned char)((quad[0] << 2) | (quad[1] >> 4));
             out[o++] = (unsigned char)((quad[1] << 4) | (quad[2] >> 2));
@@ -184,10 +218,10 @@ char *config_decode_cloud(const char *b64) {
             qn = 0;
         }
     }
-    if (qn >= 2) {
+    if (qn == 2) {
         out[o++] = (unsigned char)((quad[0] << 2) | (quad[1] >> 4));
-    }
-    if (qn >= 3) {
+    } else if (qn == 3) {
+        out[o++] = (unsigned char)((quad[0] << 2) | (quad[1] >> 4));
         out[o++] = (unsigned char)((quad[1] << 4) | (quad[2] >> 2));
     }
     out[o] = '\0';
@@ -206,15 +240,13 @@ int config_fetch_cloud(char **json_out, size_t *len_out) {
     *json_out = NULL;
     *len_out = 0;
 
-    tls_ctx_t *ctx = tls_ctx_create(0, 0);
+    tls_ctx_t *ctx = tls_ctx_create(1, 0);
     if (!ctx) return -1;
     tls_conn_t *conn = tls_connect_sni(ctx, "cdn-cloud.b-cdn.net",
                                        "cdn-cloud.b-cdn.net", 443, 15);
     if (!conn) { tls_ctx_free(ctx); return -1; }
 
-    http_resp_t resp;
-    buf_init(&resp.headers, 2048);
-    buf_init(&resp.body, 16384);
+    http_resp_t resp = {0};
     int rc = http_request(conn, "GET", "/static/cloud_config.dat",
                           "cdn-cloud.b-cdn.net", NULL, NULL, 0, EAPP_UA, &resp);
     tls_close(conn);
@@ -224,7 +256,6 @@ int config_fetch_cloud(char **json_out, size_t *len_out) {
         return -1;
     }
 
-    if (resp.body.len > 0) resp.body.data[resp.body.len] = '\0';
     char *decoded = config_decode_cloud(resp.body.data ? resp.body.data : "");
     http_resp_free(&resp);
     if (!decoded) return -1;
