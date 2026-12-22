@@ -13,6 +13,7 @@
 #include <stdatomic.h>
 #include <time.h>
 #include <pthread.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -94,16 +95,28 @@ typedef struct {
     buf_t ws_pending;        /* leftover bytes after WS handshake */
 } tls_conn_t;
 
+typedef struct tls_pin_store tls_pin_store_t; /* rules parsed from EAPP_TLS_SPKI_PINS */
+
 typedef struct {
     SSL_CTX *ctx;
     int verify_hostname;
-    int pin_certs;           /* Reserved SPKI-pin flag: accepted for API
-                              * compatibility, not enforced. Cloud-config pins
-                              * arrive over the same CA-verified channel, their
-                              * signature has no trusted verification key here,
-                              * and the current pins are stale vs live chains;
-                              * fail-closed pinning would break the control
-                              * channel. CA + hostname verification is active. */
+    int pin_certs;           /* Nonzero enables local per-host SPKI pin rules
+                              * from EAPP_TLS_SPKI_PINS:
+                              * "host=pin[,pin...];..." where pin is padded
+                              * base64 SHA-256 of a certificate's DER
+                              * SubjectPublicKeyInfo (any cert in the verified
+                              * chain leaf..root). Host matches the SNI/verify
+                              * hostname case-insensitively; "*" is fallback.
+                              * Pinning is additive to CA + hostname checks:
+                              * tls_ctx_create(0, 1) is rejected. A non-empty env
+                              * that is malformed/oversized makes
+                              * tls_ctx_create return NULL (fail closed); a
+                              * matched host rule must match a chain cert or the
+                              * handshake fails. Unset/empty env = no rules.
+                              * Cloud-config cert_pin.pins_list is still ignored:
+                              * it arrives unsigned over the same CA channel and
+                              * its current pins match no live chain. */
+    tls_pin_store_t *pins;
 } tls_ctx_t;
 
 typedef struct {
@@ -133,9 +146,35 @@ void buf_clear_drop(buf_t *b);
 const char *buf_cstr(const buf_t *b);   /* always NUL-terminated, never NULL */
 
 /* ===== DNS ===== */
+/* Async system resolution result: copied getaddrinfo entries. getaddrinfo
+ * runs on a small worker pool so callers never block libc's resolver and can
+ * abandon a lookup at their deadline or on daemon shutdown. */
+#define DNS_MAX_ADDRS           64
+#define DNS_RESOLVE_LOW_PRIORITY 0x1u
+
+typedef struct {
+    struct sockaddr_storage addr;
+    socklen_t addrlen;
+    int family;
+    int socktype;
+    int protocol;
+} dns_addr_t;
+
+/* Resolve host (+ optional service port; NULL/"" = none) with the given
+ * family (AF_UNSPEC/AF_INET/AF_INET6) and socktype. Copies at most max_addrs
+ * (capped at DNS_MAX_ADDRS) results in getaddrinfo order and returns the count
+ * (>0), or -1 on failure with errno set (EINVAL, ESHUTDOWN, ETIMEDOUT, EAGAIN,
+ * ENOMEM, ENOENT, EHOSTUNREACH). The wait is bounded by timeout_ms (<=0 selects 3000,
+ * capped at 60000) and checked in 100 ms shutdown-aware slices. Concurrent
+ * identical lookups share one in-flight getaddrinfo call; queued jobs whose
+ * waiters all abandoned are skipped. DNS_RESOLVE_LOW_PRIORITY (bulk/peer-driven
+ * callers) queues behind normal control/connect lookups. */
+int dns_resolve_addrs(const char *host, const char *port, int family,
+                      int socktype, dns_addr_t *addrs, size_t max_addrs,
+                      int timeout_ms, unsigned flags);
 /* Resolve to the first A record (IPv4 literal echoed unchanged). Results are
- * cached for their TTL; the system resolver is preferred, raw UDP DNS is the
- * fallback. */
+ * cached for their TTL; the system resolver is preferred (bounded 3 s,
+ * shutdown-aware), raw UDP DNS is the serialized fallback (up to 3 x 1.5 s). */
 int dns_resolve_a(const char *hostname, char *ip_out, size_t len);
 /* Caller frees each returned string. */
 int dns_resolve_a_multi(const char *hostname, char **ips, size_t max, size_t *count);
@@ -148,14 +187,20 @@ void dns_cache_clear(void);
 size_t dns_cache_size(void);
 
 /* ===== TLS / WS ===== */
+/* pin_certs != 0 requires verify_hostname != 0 (returns NULL otherwise) and
+ * snapshots local SPKI pin rules from EAPP_TLS_SPKI_PINS; unset/empty env
+ * means no pin rules (normal CA + hostname verification). Returns NULL when
+ * the env is non-empty but malformed/oversized (fail closed). */
 tls_ctx_t *tls_ctx_create(int verify_hostname, int pin_certs);
 void tls_ctx_free(tls_ctx_t *ctx);
-/* Low-level blocking TCP connect to host:port with connect timeout and
- * multi-address fallback. Returns socket fd or -1. */
+/* Blocking TCP connect to host:port with connect timeout and multi-address
+ * fallback. Resolution runs on the shutdown-aware async resolver pool and
+ * shares one total deadline with the connect attempts. Returns socket fd or -1. */
 int tcp_connect_host(const char *host, uint16_t port, int timeout_sec);
 /* Wrap an already-connected socket in TLS. Takes ownership of sock (closes it
  * on failure). Sends SNI and enforces hostname verification when the context
- * was created with verify_hostname=1. Returns NULL on failure. */
+ * was created with verify_hostname=1; enforces matching local SPKI pin rules
+ * when the context was created with pin_certs=1. Returns NULL on failure. */
 tls_conn_t *tls_attach_socket(tls_ctx_t *ctx, int sock, const char *sni_host,
                               int timeout_sec);
 tls_conn_t *tls_connect(tls_ctx_t *ctx, const char *host, uint16_t port, int timeout_sec);

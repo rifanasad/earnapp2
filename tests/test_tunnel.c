@@ -345,6 +345,7 @@ static int wait_tunnels_done(worker_t *w, int timeout_ms) {
 
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
+    unsetenv("EAPP_TLS_SPKI_PINS");
     tunnel_set_allow_loopback(1);
     FILE *fp = fopen("tests/tmp_tunnel_ca.pem", "w");
     if (!fp) {

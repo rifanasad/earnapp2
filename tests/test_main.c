@@ -16,6 +16,9 @@
 #include <arpa/inet.h>
 #include <openssl/sha.h>
 #include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+#include <openssl/crypto.h>
 
 /* ===== Test bookkeeping ===== */
 
@@ -605,6 +608,328 @@ static void test_tls_verify(void) {
     unlink("tests/tmp_verify_ca.pem");
 }
 
+/* ===== Async resolver pool ===== */
+
+typedef struct {
+    int result;
+} dns_thread_arg_t;
+
+static void *dns_lookup_thread(void *arg) {
+    dns_thread_arg_t *a = (dns_thread_arg_t *)arg;
+    dns_addr_t addrs[4];
+    a->result = dns_resolve_addrs("localhost", NULL, AF_INET, SOCK_STREAM,
+                                  addrs, 4, 2000, 0);
+    return NULL;
+}
+
+static void test_dns_async_resolver(void) {
+    dns_addr_t addrs[4];
+    dns_cache_clear();
+
+    CHECK(dns_resolve_addrs(NULL, NULL, AF_INET, SOCK_STREAM, addrs, 4,
+                            1000, 0) == -1 && errno == EINVAL,
+          "resolver rejects NULL host");
+    char longhost[300];
+    memset(longhost, 'a', sizeof(longhost) - 1);
+    longhost[sizeof(longhost) - 1] = '\0';
+    CHECK(dns_resolve_addrs(longhost, NULL, AF_INET, SOCK_STREAM, addrs, 4,
+                            1000, 0) == -1 && errno == EINVAL,
+          "resolver rejects overlong host");
+    CHECK(dns_resolve_addrs("localhost", NULL, AF_INET, SOCK_STREAM, addrs, 0,
+                            1000, 0) == -1 && errno == EINVAL,
+          "resolver rejects zero max_addrs");
+    CHECK(dns_resolve_addrs("localhost", "1234567890123456", AF_INET,
+                            SOCK_STREAM, addrs, 4, 1000, 0) == -1 &&
+          errno == EINVAL, "resolver rejects overlong service");
+
+    int n = dns_resolve_addrs("127.0.0.1", NULL, AF_INET, SOCK_STREAM,
+                              addrs, 4, 1000, 0);
+    CHECK(n == 1, "resolver returns numeric IPv4 (n=%d)", n);
+    if (n == 1) {
+        CHECK(addrs[0].family == AF_INET &&
+              addrs[0].addrlen == sizeof(struct sockaddr_in),
+              "numeric result address family/len");
+        const struct sockaddr_in *sin =
+            (const struct sockaddr_in *)&addrs[0].addr;
+        char ip[INET_ADDRSTRLEN] = {0};
+        inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip));
+        CHECK(strcmp(ip, "127.0.0.1") == 0, "numeric result roundtrip (%s)", ip);
+    }
+
+    n = dns_resolve_addrs("localhost", "80", AF_UNSPEC, SOCK_STREAM,
+                          addrs, 4, 2000, 0);
+    CHECK(n >= 1, "resolver resolves localhost with service (n=%d)", n);
+    if (n >= 1) {
+        int ok_families = 1;
+        for (int i = 0; i < n; i++) {
+            if (addrs[i].family != AF_INET && addrs[i].family != AF_INET6)
+                ok_families = 0;
+            if (addrs[i].addrlen == 0 ||
+                addrs[i].addrlen > sizeof(addrs[i].addr))
+                ok_families = 0;
+        }
+        CHECK(ok_families, "resolver result families/lengths valid");
+    }
+
+    n = dns_resolve_addrs("localhost", NULL, AF_INET, SOCK_STREAM,
+                          addrs, 4, 2000, DNS_RESOLVE_LOW_PRIORITY);
+    CHECK(n >= 1, "resolver low-priority lookup succeeds (n=%d)", n);
+
+    /* A one-millisecond budget must still return promptly (success if the
+     * lookup won the race, ETIMEDOUT otherwise), never block for long. */
+    uint64_t t0 = time_ms();
+    n = dns_resolve_addrs("localhost", NULL, AF_INET, SOCK_STREAM,
+                          addrs, 4, 1, 0);
+    uint64_t elapsed = time_ms() - t0;
+    CHECK((n > 0 || (n == -1 && errno == ETIMEDOUT)) && elapsed < 500,
+          "resolver short timeout bounded (n=%d errno=%d %llu ms)",
+          n, errno, (unsigned long long)elapsed);
+
+    /* Concurrent identical lookups share one in-flight job and all succeed. */
+    enum { NTHREADS = 8 };
+    pthread_t tids[NTHREADS];
+    dns_thread_arg_t args[NTHREADS];
+    for (int i = 0; i < NTHREADS; i++) args[i].result = 0;
+    int started = 0;
+    for (int i = 0; i < NTHREADS; i++) {
+        if (pthread_create(&tids[i], NULL, dns_lookup_thread, &args[i]) == 0)
+            started++;
+        else args[i].result = -1000 - i;
+    }
+    CHECK(started == NTHREADS, "resolver concurrency threads started (%d)", started);
+    for (int i = 0; i < started; i++) pthread_join(tids[i], NULL);
+    int all_ok = 1;
+    for (int i = 0; i < NTHREADS; i++)
+        if (args[i].result <= 0) all_ok = 0;
+    CHECK(all_ok, "concurrent resolver lookups all succeed");
+
+    /* Pool remains healthy after the burst. */
+    n = dns_resolve_addrs("localhost", NULL, AF_INET, SOCK_STREAM,
+                          addrs, 4, 2000, 0);
+    CHECK(n >= 1, "resolver pool healthy after burst (n=%d)", n);
+
+    char ip[16] = {0};
+    CHECK(dns_resolve_a("localhost", ip, sizeof(ip)) == 0 &&
+          strcmp(ip, "127.0.0.1") == 0,
+          "dns_resolve_a localhost caches IPv4 (%s)", ip);
+    CHECK(dns_cache_size() >= 1, "dns cache populated by dns_resolve_a");
+
+    /* Direct resolver API must short-circuit on shutdown without enqueuing. */
+    g_test_shutdown = 1;
+    t0 = time_ms();
+    n = dns_resolve_addrs("shutdown-check.invalid", NULL, AF_INET,
+                          SOCK_STREAM, addrs, 4, 1000, 0);
+    elapsed = time_ms() - t0;
+    CHECK(n == -1 && errno == ESHUTDOWN && elapsed < 200,
+          "resolver aborts on shutdown (n=%d errno=%d %llu ms)",
+          n, errno, (unsigned long long)elapsed);
+    g_test_shutdown = 0;
+    dns_cache_clear();
+}
+
+/* ===== Local SPKI pin enforcement ===== */
+
+static const char TEST_ZERO_PIN[] =
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+static int test_cert_spki_pin(char *out, size_t outsz) {
+    if (!out || outsz < 45) return -1;
+    BIO *bio = BIO_new_mem_buf(TEST_CERT_PEM, -1);
+    X509 *x = bio ? PEM_read_bio_X509(bio, NULL, NULL, NULL) : NULL;
+    if (bio) BIO_free(bio);
+    if (!x) return -1;
+    EVP_PKEY *pk = X509_get0_pubkey(x);
+    int len = pk ? i2d_PUBKEY(pk, NULL) : -1;
+    int ok = 0;
+    if (len > 0 && len <= 8192) {
+        unsigned char *der = malloc((size_t)len);
+        if (der) {
+            unsigned char *p = der;
+            ok = (i2d_PUBKEY(pk, &p) == len);
+            unsigned char dig[32];
+            if (ok) SHA256(der, (size_t)len, dig);
+            free(der);
+            if (ok && EVP_EncodeBlock((unsigned char *)out, dig, 32) == 44) {
+                out[44] = '\0';
+                ok = 1;
+            }
+        }
+    }
+    X509_free(x);
+    return ok ? 0 : -1;
+}
+
+static void pin_env_connect(uint16_t port, const char *env, const char *sni,
+                            int expect_conn, const char *label) {
+    if (env) setenv("EAPP_TLS_SPKI_PINS", env, 1);
+    else unsetenv("EAPP_TLS_SPKI_PINS");
+    tls_ctx_t *ctx = tls_ctx_create(1, 1);
+    CHECK(ctx != NULL, "pin ctx create: %s", label);
+    if (ctx) {
+        tls_conn_t *conn = tls_connect_sni(ctx, "127.0.0.1", sni, port, 5);
+        CHECK((conn != NULL) == (expect_conn != 0), "pin connect: %s", label);
+        if (conn) tls_close(conn);
+        tls_ctx_free(ctx);
+    }
+    unsetenv("EAPP_TLS_SPKI_PINS");
+}
+
+static void pin_env_reject(const char *env, const char *label) {
+    setenv("EAPP_TLS_SPKI_PINS", env, 1);
+    tls_ctx_t *ctx = tls_ctx_create(1, 1);
+    CHECK(ctx == NULL, "pin ctx rejects: %s", label);
+    if (ctx) tls_ctx_free(ctx);
+    unsetenv("EAPP_TLS_SPKI_PINS");
+}
+
+static void pin_env_attach(uint16_t port, const char *env, int expect_conn,
+                           const char *label) {
+    setenv("EAPP_TLS_SPKI_PINS", env, 1);
+    tls_ctx_t *ctx = tls_ctx_create(1, 1);
+    CHECK(ctx != NULL, "pin attach ctx: %s", label);
+    if (ctx) {
+        int sock = tcp_connect_host("127.0.0.1", port, 5);
+        CHECK(sock >= 0, "pin attach socket: %s", label);
+        if (sock >= 0) {
+            tls_conn_t *conn = tls_attach_socket(ctx, sock, NULL, 5);
+            CHECK((conn != NULL) == (expect_conn != 0), "pin attach: %s", label);
+            if (conn) tls_close(conn);
+        }
+        tls_ctx_free(ctx);
+    }
+    unsetenv("EAPP_TLS_SPKI_PINS");
+}
+
+static void test_tls_spki_pins(void) {
+    char pin[45] = {0};
+    CHECK(test_cert_spki_pin(pin, sizeof(pin)) == 0,
+          "compute test cert SPKI pin");
+    if (!pin[0]) return;
+    CHECK(strlen(TEST_ZERO_PIN) == 44, "zero pin fixture length");
+
+    FILE *fp = fopen("tests/tmp_spki_ca.pem", "w");
+    CHECK(fp != NULL, "write spki CA temp file");
+    if (!fp) return;
+    fputs(TEST_CERT_PEM, fp);
+    fclose(fp);
+    setenv("SSL_CERT_FILE", "tests/tmp_spki_ca.pem", 1);
+
+    tls_verify_scenario_t sc;
+    atomic_init(&sc.accepted, 0);
+    uint16_t port = 0;
+    mock_server_t *srv = mock_server_start(1, tls_drain_handler, &sc, &port);
+    CHECK(srv != NULL, "spki mock server start");
+
+    if (srv) {
+        /* Fail-closed configuration parsing. */
+        pin_env_reject("localhost", "missing '='");
+        pin_env_reject("=notempty", "empty host");
+        pin_env_reject("localhost=", "empty pin list");
+        pin_env_reject("localhost=abc", "bad pin length");
+        char nopad[45];
+        memcpy(nopad, pin, 43);
+        nopad[43] = '\0';
+        char env[256];
+        snprintf(env, sizeof(env), "localhost=%s", nopad);
+        pin_env_reject(env, "unpadded pin");
+        char nc[45];
+        memcpy(nc, TEST_ZERO_PIN, 44);
+        nc[42] = 'B';
+        snprintf(env, sizeof(env), "localhost=%s", nc);
+        pin_env_reject(env, "non-canonical pin");
+        snprintf(env, sizeof(env), "localhost=%s,", pin);
+        pin_env_reject(env, "trailing comma");
+        snprintf(env, sizeof(env), "localhost=%s,,%s", pin, TEST_ZERO_PIN);
+        pin_env_reject(env, "empty pin entry");
+
+        char many_pins[600];
+        snprintf(many_pins, sizeof(many_pins), "localhost=");
+        for (int i = 0; i < 9; i++) {
+            if (i) strncat(many_pins, ",", sizeof(many_pins) - strlen(many_pins) - 1);
+            strncat(many_pins, TEST_ZERO_PIN, sizeof(many_pins) - strlen(many_pins) - 1);
+        }
+        pin_env_reject(many_pins, "too many pins");
+
+        char many_rules[2200];
+        many_rules[0] = '\0';
+        for (int i = 0; i < 33; i++) {
+            char rule[80];
+            snprintf(rule, sizeof(rule), "%sh%d=%s", i ? ";" : "", i, TEST_ZERO_PIN);
+            strncat(many_rules, rule, sizeof(many_rules) - strlen(many_rules) - 1);
+        }
+        pin_env_reject(many_rules, "too many rules");
+
+        char *big = malloc(9000);
+        if (big) {
+            memset(big, 'a', 8999);
+            big[8999] = '\0';
+            pin_env_reject(big, "env too long");
+            free(big);
+        }
+
+        setenv("EAPP_TLS_SPKI_PINS", "localhost", 1);
+        tls_ctx_t *insecure = tls_ctx_create(0, 1);
+        CHECK(insecure == NULL, "pin_certs requires verify_hostname");
+        if (insecure) tls_ctx_free(insecure);
+        tls_ctx_t *nopin = tls_ctx_create(1, 0);
+        CHECK(nopin != NULL, "pin_certs=0 ignores malformed env");
+        if (nopin) tls_ctx_free(nopin);
+        unsetenv("EAPP_TLS_SPKI_PINS");
+
+        /* Unset/empty env: pinning is a no-op, CA + SAN still enforced. */
+        pin_env_connect(port, NULL, "localhost", 1, "no env");
+        pin_env_connect(port, "", "localhost", 1, "empty env");
+
+        /* Exact host, case-insensitive, whitespace, newline rules. */
+        snprintf(env, sizeof(env), "localhost=%s", pin);
+        pin_env_connect(port, env, "localhost", 1, "exact host match");
+        snprintf(env, sizeof(env), "LOCALHOST=%s", pin);
+        pin_env_connect(port, env, "localhost", 1, "case-insensitive host");
+        snprintf(env, sizeof(env), "  localhost = %s  ", pin);
+        pin_env_connect(port, env, "localhost", 1, "whitespace trimmed");
+        snprintf(env, sizeof(env), "localhost=%s\n127.0.0.1=%s\n", pin, pin);
+        pin_env_connect(port, env, "localhost", 1, "newline rule localhost");
+        pin_env_connect(port, env, "127.0.0.1", 1, "newline rule IP SAN");
+
+        /* Duplicate host rules merge pins. */
+        snprintf(env, sizeof(env), "localhost=%s;localhost=%s",
+                 TEST_ZERO_PIN, pin);
+        pin_env_connect(port, env, "localhost", 1, "duplicate host merges");
+
+        /* Wrong pin fails closed; unlisted host keeps CA + SAN only. */
+        snprintf(env, sizeof(env), "localhost=%s", TEST_ZERO_PIN);
+        pin_env_connect(port, env, "localhost", 0, "wrong pin rejected");
+        snprintf(env, sizeof(env), "127.0.0.1=%s", TEST_ZERO_PIN);
+        pin_env_connect(port, env, "127.0.0.1", 0, "wrong IP pin rejected");
+        snprintf(env, sizeof(env), "localhost=%s", pin);
+        pin_env_connect(port, env, "127.0.0.1", 1, "unlisted host not pinned");
+
+        /* Wildcard fallback and exact-over-wildcard precedence. */
+        snprintf(env, sizeof(env), "*=%s", pin);
+        pin_env_connect(port, env, "localhost", 1, "wildcard match localhost");
+        pin_env_connect(port, env, "127.0.0.1", 1, "wildcard match IP");
+        snprintf(env, sizeof(env), "*=%s", TEST_ZERO_PIN);
+        pin_env_connect(port, env, "localhost", 0, "wildcard mismatch");
+        snprintf(env, sizeof(env), "*=%s;localhost=%s",
+                 TEST_ZERO_PIN, pin);
+        pin_env_connect(port, env, "localhost", 1, "exact beats wildcard");
+        pin_env_connect(port, env, "127.0.0.1", 0, "wildcard applies to other host");
+
+        /* Wildcard also covers an absent SNI host. */
+        snprintf(env, sizeof(env), "*=%s", pin);
+        pin_env_attach(port, env, 1, "wildcard no-SNI match");
+        snprintf(env, sizeof(env), "*=%s", TEST_ZERO_PIN);
+        pin_env_attach(port, env, 0, "wildcard no-SNI mismatch");
+
+        CHECK(atomic_load(&sc.accepted) >= 10,
+              "pin scenarios reached mock handler (got %d)",
+              atomic_load(&sc.accepted));
+    }
+    mock_server_stop(srv);
+    unsetenv("SSL_CERT_FILE");
+    unlink("tests/tmp_spki_ca.pem");
+}
+
 /* ===== WebSocket tests ===== */
 
 static size_t ws_build_frame(unsigned char *out, int fin, int opcode,
@@ -1089,13 +1414,16 @@ static void test_files_registry_config(void) {
 
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
+    unsetenv("EAPP_TLS_SPKI_PINS");
     test_buffers();
     test_json();
     test_dns_parser();
+    test_dns_async_resolver();
     test_net_handshakes();
     test_http_client();
     test_tls_read_until_boundary();
     test_tls_verify();
+    test_tls_spki_pins();
     test_websocket();
     test_status_module();
     test_proxy_validation();

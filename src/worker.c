@@ -278,7 +278,7 @@ int worker_session_connect(worker_t *w) {
     }
     if (daemon_shutting_down()) { close(sock); return -1; }
 
-    tls_ctx_t *ctx = tls_ctx_create(1, 0);
+    tls_ctx_t *ctx = tls_ctx_create(1, 1);
     if (!ctx) { close(sock); return -1; }
     tls_conn_t *conn = tls_attach_socket(ctx, sock, tgt_host, WORKER_TLS_TIMEOUT_S);
     if (!conn) { tls_ctx_free(ctx); return -1; }

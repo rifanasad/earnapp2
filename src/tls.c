@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <ctype.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -23,6 +24,7 @@
 #include <openssl/sha.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
+#include <openssl/crypto.h>
 
 /* ===== Low-level socket helpers ===== */
 
@@ -53,14 +55,181 @@ static int wait_fd(int fd, short events, int timeout_ms) {
     }
 }
 
+/* ===== Local SPKI pin rules (EAPP_TLS_SPKI_PINS) =====
+ * Format: "host=base64_sha256_spki[,base64_sha256_spki...];..." (newlines also
+ * separate rules). Each pin is the padded base64 SHA-256 of the DER
+ * SubjectPublicKeyInfo of a certificate in the verified chain:
+ *   openssl x509 -pubkey -noout | openssl pkey -pubin -outform DER |
+ *   openssl dgst -sha256 -binary | openssl enc -base64
+ * Host matching is case-insensitive against the SNI/verified hostname; "*" is
+ * the fallback when no exact host rule exists. Any malformed, non-canonical or
+ * oversized config rejects the whole pin store so a typo can never silently
+ * disable pinning. */
+
+#define TLS_PIN_MAX_RULES 32
+#define TLS_PIN_MAX_PINS  8
+#define TLS_PIN_B64_LEN   44
+#define TLS_PIN_ENV_MAX   8192
+
+typedef struct {
+    char host[EAPP_MAX_HOSTNAME];
+    unsigned char pins[TLS_PIN_MAX_PINS][32];
+    int pin_count;
+} tls_pin_rule_t;
+
+struct tls_pin_store {
+    tls_pin_rule_t rules[TLS_PIN_MAX_RULES];
+    int rule_count;
+};
+
+static char *tls_trim(char *s) {
+    while (*s && isspace((unsigned char)*s)) s++;
+    size_t n = strlen(s);
+    while (n > 0 && isspace((unsigned char)s[n - 1])) s[--n] = '\0';
+    return s;
+}
+
+/* Decode one padded base64 SHA-256 digest (44 chars -> 32 bytes) and reject
+ * non-canonical encodings (stray bits in the final quantum). */
+static int tls_b64_pin_decode(const char *s, unsigned char out[32]) {
+    if (!s || strlen(s) != TLS_PIN_B64_LEN || s[TLS_PIN_B64_LEN - 1] != '=')
+        return -1;
+    unsigned char tmp[TLS_PIN_B64_LEN];
+    int n = EVP_DecodeBlock(tmp, (const unsigned char *)s, TLS_PIN_B64_LEN);
+    if (n != 33) return -1;
+    unsigned char re[TLS_PIN_B64_LEN + 4];
+    int rn = EVP_EncodeBlock(re, tmp, 32);
+    if (rn != TLS_PIN_B64_LEN || memcmp(re, s, TLS_PIN_B64_LEN) != 0)
+        return -1;
+    memcpy(out, tmp, 32);
+    return 0;
+}
+
+static int tls_pin_host_valid(const char *host) {
+    size_t n = strlen(host);
+    if (n == 0 || n >= EAPP_MAX_HOSTNAME) return 0;
+    if (strcmp(host, "*") == 0) return 1;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)host[i];
+        if (!(isalnum(c) || c == '.' || c == '-' || c == '_')) return 0;
+    }
+    return 1;
+}
+
+/* Returns NULL with *err_reason == NULL when EAPP_TLS_SPKI_PINS is unset or
+ * empty (no local rules). Any non-empty value that cannot be parsed cleanly
+ * returns NULL with a reason so the caller can fail closed. */
+static tls_pin_store_t *tls_pin_store_load(const char **err_reason) {
+    *err_reason = NULL;
+    const char *env = getenv("EAPP_TLS_SPKI_PINS");
+    if (!env || !env[0]) return NULL;
+    if (strlen(env) > TLS_PIN_ENV_MAX) {
+        *err_reason = "EAPP_TLS_SPKI_PINS too long";
+        return NULL;
+    }
+    tls_pin_store_t *store = calloc(1, sizeof(*store));
+    if (!store) { *err_reason = "out of memory"; return NULL; }
+    char *copy = strdup(env);
+    if (!copy) { free(store); *err_reason = "out of memory"; return NULL; }
+
+    char *save = NULL;
+    for (char *rule = strtok_r(copy, ";\n", &save); rule;
+         rule = strtok_r(NULL, ";\n", &save)) {
+        char *trimmed = tls_trim(rule);
+        if (!trimmed[0]) continue;
+        char *eq = strchr(trimmed, '=');
+        if (!eq) { *err_reason = "rule missing host=pin"; goto fail; }
+        *eq = '\0';
+        char *host = tls_trim(trimmed);
+        char *pinlist = tls_trim(eq + 1);
+        if (!tls_pin_host_valid(host)) {
+            *err_reason = "invalid host in pin rule";
+            goto fail;
+        }
+        if (!pinlist[0]) { *err_reason = "empty pin list"; goto fail; }
+
+        tls_pin_rule_t *r = NULL;
+        for (int i = 0; i < store->rule_count; i++) {
+            if (strcasecmp(store->rules[i].host, host) == 0) {
+                r = &store->rules[i];
+                break;
+            }
+        }
+        if (!r) {
+            if (store->rule_count >= TLS_PIN_MAX_RULES) {
+                *err_reason = "too many pin rules";
+                goto fail;
+            }
+            r = &store->rules[store->rule_count++];
+            memset(r, 0, sizeof(*r));
+            for (size_t i = 0; host[i]; i++)
+                r->host[i] = (char)tolower((unsigned char)host[i]);
+        }
+
+        int pins_in_rule = 0;
+        int commas = 0;
+        for (const char *q = pinlist; *q; q++) if (*q == ',') commas++;
+        char *psave = NULL;
+        for (char *tok = strtok_r(pinlist, ",", &psave); tok;
+             tok = strtok_r(NULL, ",", &psave)) {
+            char *p = tls_trim(tok);
+            if (!p[0]) { *err_reason = "empty SPKI pin"; goto fail; }
+            pins_in_rule++;
+            unsigned char key[32];
+            if (tls_b64_pin_decode(p, key) != 0) {
+                *err_reason = "invalid SPKI pin (want padded base64 SHA-256)";
+                goto fail;
+            }
+            if (r->pin_count >= TLS_PIN_MAX_PINS) {
+                *err_reason = "too many pins for host";
+                goto fail;
+            }
+            memcpy(r->pins[r->pin_count++], key, 32);
+        }
+        /* Reject empty list entries and trailing commas instead of silently
+         * discarding them: a typo must not weaken a pin rule. */
+        if (pins_in_rule == 0 || pins_in_rule != commas + 1) {
+            *err_reason = "empty SPKI pin";
+            goto fail;
+        }
+    }
+    free(copy);
+    if (store->rule_count == 0) {
+        free(store);
+        *err_reason = "no pin rules in EAPP_TLS_SPKI_PINS";
+        return NULL;
+    }
+    return store;
+
+fail:
+    free(copy);
+    free(store);
+    return NULL;
+}
+
 /* ===== TLS Context ===== */
 
 tls_ctx_t *tls_ctx_create(int verify_hostname, int pin_certs) {
+    if (pin_certs && !verify_hostname) {
+        log_warn("TLS: pin_certs requires verify_hostname; refusing insecure pin context");
+        return NULL;
+    }
     tls_ctx_t *tctx = calloc(1, sizeof(tls_ctx_t));
     if (!tctx) return NULL;
 
+    if (pin_certs) {
+        const char *err = NULL;
+        tctx->pins = tls_pin_store_load(&err);
+        if (!tctx->pins && err) {
+            log_warn("TLS: invalid EAPP_TLS_SPKI_PINS: %s", err);
+            free(tctx);
+            return NULL;
+        }
+    }
+
     tctx->ctx = SSL_CTX_new(TLS_client_method());
     if (!tctx->ctx) {
+        free(tctx->pins);
         free(tctx);
         return NULL;
     }
@@ -86,6 +255,7 @@ tls_ctx_t *tls_ctx_create(int verify_hostname, int pin_certs) {
 void tls_ctx_free(tls_ctx_t *ctx) {
     if (ctx) {
         if (ctx->ctx) SSL_CTX_free(ctx->ctx);
+        free(ctx->pins);
         free(ctx);
     }
 }
@@ -95,26 +265,31 @@ void tls_ctx_free(tls_ctx_t *ctx) {
 int tcp_connect_host(const char *host, uint16_t port, int timeout_sec) {
     if (!host || !host[0] || port == 0) return -1;
     if (timeout_sec <= 0) timeout_sec = 8;
-
-    struct addrinfo hints = {0}, *res = NULL;
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
+    if (timeout_sec > 60) timeout_sec = 60;
+    int budget_ms = timeout_sec * 1000;
+    uint64_t deadline = time_ms() + (uint64_t)budget_ms;
 
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%u", port);
-    if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) return -1;
 
-    uint64_t deadline = time_ms() + (uint64_t)timeout_sec * 1000ULL;
+    dns_addr_t addrs[DNS_MAX_ADDRS];
+    int naddrs = dns_resolve_addrs(host, port_str, AF_UNSPEC, SOCK_STREAM,
+                                   addrs, DNS_MAX_ADDRS, budget_ms, 0);
+    if (naddrs <= 0) {
+        if (errno == 0) errno = daemon_shutting_down() ? ESHUTDOWN : EHOSTUNREACH;
+        return -1;
+    }
+
     int last_errno = 0;
     int sock = -1;
 
-    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+    for (int i = 0; i < naddrs; i++) {
         if (daemon_shutting_down()) break;
-        uint64_t now = time_ms();
-        if (now >= deadline) break;
-        int remain_ms = (int)(deadline - now);
+        uint64_t t = time_ms();
+        if (t >= deadline) break;
+        int remain_ms = (int)(deadline - t);
 
-        int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        int fd = socket(addrs[i].family, addrs[i].socktype, addrs[i].protocol);
         if (fd < 0) { last_errno = errno; continue; }
 
         int flags = fcntl(fd, F_GETFL, 0);
@@ -124,7 +299,7 @@ int tcp_connect_host(const char *host, uint16_t port, int timeout_sec) {
             continue;
         }
 
-        int ret = connect(fd, ai->ai_addr, ai->ai_addrlen);
+        int ret = connect(fd, (struct sockaddr *)&addrs[i].addr, addrs[i].addrlen);
         if (ret < 0 && errno != EINPROGRESS) {
             last_errno = errno;
             close(fd);
@@ -157,9 +332,85 @@ int tcp_connect_host(const char *host, uint16_t port, int timeout_sec) {
         break;
     }
 
-    freeaddrinfo(res);
-    if (sock < 0) errno = last_errno;
+    if (sock < 0) {
+        if (daemon_shutting_down()) errno = ESHUTDOWN;
+        else errno = last_errno ? last_errno : ETIMEDOUT;
+    }
     return sock;
+}
+
+/* ===== SPKI pin enforcement ===== */
+
+static int tls_spki_sha256(const X509 *cert, unsigned char out[32]) {
+    if (!cert) return -1;
+    EVP_PKEY *pk = X509_get0_pubkey(cert);
+    if (!pk) return -1;
+    int len = i2d_PUBKEY(pk, NULL);
+    if (len <= 0 || len > 8192) return -1;
+    unsigned char *der = malloc((size_t)len);
+    if (!der) return -1;
+    unsigned char *p = der;
+    int written = i2d_PUBKEY(pk, &p);
+    int ok = (written == len);
+    if (ok) SHA256(der, (size_t)len, out);
+    free(der);
+    return ok ? 0 : -1;
+}
+
+/* Exact host rule wins; "*" applies only when no exact rule matched (and also
+ * covers an absent SNI host so a wildcard rule cannot be bypassed). */
+static const tls_pin_rule_t *tls_pin_rule_for(const tls_ctx_t *ctx, const char *host) {
+    if (!ctx || !ctx->pin_certs || !ctx->pins) return NULL;
+    const tls_pin_rule_t *wild = NULL;
+    for (int i = 0; i < ctx->pins->rule_count; i++) {
+        const tls_pin_rule_t *r = &ctx->pins->rules[i];
+        if (strcmp(r->host, "*") == 0) { wild = r; continue; }
+        if (host && host[0] && strcasecmp(r->host, host) == 0) return r;
+    }
+    return wild;
+}
+
+static int tls_rule_accepts_cert(const tls_pin_rule_t *rule, const X509 *cert) {
+    unsigned char digest[32];
+    if (tls_spki_sha256(cert, digest) != 0) return 0;
+    int hit = 0;
+    for (int i = 0; i < rule->pin_count && i < TLS_PIN_MAX_PINS; i++)
+        if (CRYPTO_memcmp(digest, rule->pins[i], 32) == 0) hit = 1;
+    return hit;
+}
+
+static int tls_spki_pins_check(const tls_ctx_t *ctx, SSL *ssl, const char *host) {
+    if (!ctx || !ctx->pin_certs) return 1;
+    const tls_pin_rule_t *rule = tls_pin_rule_for(ctx, host);
+    if (!rule) return 1; /* host not pinned: CA + hostname verification stands */
+    if (ctx->verify_hostname && SSL_get_verify_result(ssl) != X509_V_OK) {
+        log_warn("TLS: certificate verification failed before SPKI pin check");
+        return 0;
+    }
+    int matched = 0;
+    STACK_OF(X509) *chain = SSL_get0_verified_chain(ssl);
+    int n = chain ? sk_X509_num(chain) : 0;
+    for (int i = 0; i < n; i++) {
+        const X509 *cert = sk_X509_value(chain, i);
+        if (tls_rule_accepts_cert(rule, cert)) matched = 1;
+    }
+    if (n == 0) {
+        /* No verified chain object: fall back to the authenticated leaf only.
+         * Never scan SSL_get_peer_cert_chain() here: those are the raw
+         * peer-supplied certificates and an attacker can append a copy of a
+         * pinned certificate without owning its key. */
+        X509 *leaf = SSL_get1_peer_certificate(ssl);
+        if (leaf) {
+            if (tls_rule_accepts_cert(rule, leaf)) matched = 1;
+            X509_free(leaf);
+        }
+    }
+    if (!matched) {
+        log_warn("TLS: SPKI pin mismatch for %s",
+                 host && host[0] ? host : "<no-sni>");
+        return 0;
+    }
+    return 1;
 }
 
 /* ===== TLS session on an existing socket ===== */
@@ -240,6 +491,12 @@ tls_conn_t *tls_attach_socket(tls_ctx_t *ctx, int sock, const char *sni_host,
     }
 
     if (!SSL_is_init_finished(conn->ssl)) {
+        SSL_free(conn->ssl);
+        close(sock);
+        free(conn);
+        return NULL;
+    }
+    if (!tls_spki_pins_check(ctx, conn->ssl, sni_host)) {
         SSL_free(conn->ssl);
         close(sock);
         free(conn);

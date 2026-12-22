@@ -63,7 +63,7 @@ int config_fetch(sdk_config_t *cfg, const char *appid, const char *ver) {
     config_defaults(cfg);
     if (!appid || !ver) return -1;
 
-    tls_ctx_t *ctx = tls_ctx_create(1, 0);
+    tls_ctx_t *ctx = tls_ctx_create(1, 1);
     if (!ctx) return -1;
     tls_conn_t *conn = tls_connect_sni(ctx, "clientsdk.bright-sdk.com",
                                        "clientsdk.bright-sdk.com", 443, 15);
@@ -240,7 +240,7 @@ int config_fetch_cloud(char **json_out, size_t *len_out) {
     *json_out = NULL;
     *len_out = 0;
 
-    tls_ctx_t *ctx = tls_ctx_create(1, 0);
+    tls_ctx_t *ctx = tls_ctx_create(1, 1);
     if (!ctx) return -1;
     tls_conn_t *conn = tls_connect_sni(ctx, "cdn-cloud.b-cdn.net",
                                        "cdn-cloud.b-cdn.net", 443, 15);

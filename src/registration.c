@@ -244,7 +244,7 @@ static int client_attempt(const reg_route_t *route,
                           const char *body, size_t body_len,
                           const char *content_type, const char *host_header,
                           http_resp_t *resp) {
-    tls_ctx_t *ctx = tls_ctx_create(1, 0);
+    tls_ctx_t *ctx = tls_ctx_create(1, 1);
     if (!ctx) return -1;
     tls_conn_t *conn = NULL;
     if (route && route->host && route->host[0] && route->port) {

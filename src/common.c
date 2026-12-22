@@ -107,6 +107,16 @@ const char *buf_cstr(const buf_t *buf) {
 #define DNS_MAX_CACHE 64
 #define DNS_MAX_IPS 4
 #define DNS_UDP_TIMEOUT_MS 1500
+#define DNS_SYSTEM_TIMEOUT_MS 3000
+#define DNS_RESOLVER_THREADS 4
+/* Peer-driven (low-priority) lookups may occupy at most half the workers, so
+ * control-plane DNS always has reserve capacity while a malicious/tun DNS
+ * request blocks inside libc's resolver. */
+#define DNS_LOW_MAX_RUNNING  2
+#define DNS_QUEUE_MAX        64
+#define DNS_WAIT_SLICE_MS    100
+#define DNS_DEFAULT_TIMEOUT_MS 3000
+#define DNS_MAX_TIMEOUT_MS   60000
 
 typedef struct {
     char host[EAPP_MAX_HOSTNAME];
@@ -118,9 +128,10 @@ typedef struct {
 
 static dns_cache_entry_t g_dns_cache[DNS_MAX_CACHE];
 static pthread_mutex_t g_dns_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
-/* Serializes network lookups so 25 workers asking for the same host at once
- * collapse into one query instead of a thundering herd. */
-static pthread_mutex_t g_dns_resolve_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* Serializes only the UDP fallback: after an async system lookup fails, all
+ * waiters wake together; one queries the public resolvers and the rest reuse
+ * the cached answer (lock wait is shutdown-aware). */
+static pthread_mutex_t g_dns_udp_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 void dns_cache_clear(void) {
     pthread_mutex_lock(&g_dns_cache_mutex);
@@ -191,6 +202,317 @@ static void dns_cache_store(const char *host, char ips[][16], size_t count,
     }
     pthread_mutex_unlock(&g_dns_cache_mutex);
 }
+
+/* ===== Async system resolver pool =====
+ * getaddrinfo() can block for seconds inside libc and cannot be interrupted.
+ * System lookups therefore run on a lazy worker pool; callers wait on a
+ * condition variable in 100 ms slices so they observe daemon_shutting_down()
+ * and their own deadline. In-flight jobs are coalesced per key (one
+ * getaddrinfo for a burst of identical lookups) and refcounted: the queue owns
+ * one ref until the worker finishes, and each waiter owns one more. */
+
+typedef struct dns_job {
+    struct dns_job *next_queue;
+    struct dns_job *next_inflight;
+    char host[EAPP_MAX_HOSTNAME];
+    char port[16];
+    int family;
+    int socktype;
+    int protocol;
+
+    atomic_int refs;          /* queue ref + one per waiter */
+    int waiters;              /* guarded by g_dnsq_mu */
+    pthread_mutex_t mu;       /* protects done/count/gai_err/addrs */
+    pthread_cond_t cv;
+    int done;
+    size_t count;
+    int gai_err;
+    dns_addr_t addrs[DNS_MAX_ADDRS];
+} dns_job_t;
+
+static pthread_mutex_t g_dnsq_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_dnsq_cv = PTHREAD_COND_INITIALIZER;
+static dns_job_t *g_dnsq_head[2];   /* 0 = normal, 1 = low priority */
+static dns_job_t *g_dnsq_tail[2];
+static dns_job_t *g_dnsq_inflight;
+static int g_dnsq_pending;
+static int g_dnsq_started;
+static int g_dnsq_workers;
+static int g_dnsq_low_running;  /* low-priority jobs currently in getaddrinfo */
+
+static int dns_job_init(dns_job_t *job, const char *host, const char *port,
+                        int family, int socktype, int protocol) {
+    memset(job, 0, sizeof(*job));
+    snprintf(job->host, sizeof(job->host), "%s", host);
+    snprintf(job->port, sizeof(job->port), "%s", port ? port : "");
+    job->family = family;
+    job->socktype = socktype;
+    job->protocol = protocol;
+    atomic_init(&job->refs, 1);
+    if (pthread_mutex_init(&job->mu, NULL) != 0) return -1;
+    if (pthread_cond_init(&job->cv, NULL) != 0) {
+        pthread_mutex_destroy(&job->mu);
+        return -1;
+    }
+    return 0;
+}
+
+static void dns_job_unref(dns_job_t *job) {
+    if (atomic_fetch_sub(&job->refs, 1) == 1) {
+        pthread_cond_destroy(&job->cv);
+        pthread_mutex_destroy(&job->mu);
+        free(job);
+    }
+}
+
+static size_t dns_getaddrinfo_copy(const char *host, const char *port, int family,
+                                   int socktype, int protocol, dns_addr_t *out,
+                                   size_t max, int *gai_err_out) {
+    if (gai_err_out) *gai_err_out = 0;
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = family;
+    hints.ai_socktype = socktype;
+    hints.ai_protocol = protocol;
+    struct addrinfo *res = NULL;
+    int gai = getaddrinfo(host, (port && port[0]) ? port : NULL, &hints, &res);
+    if (gai != 0) {
+        if (gai_err_out) *gai_err_out = gai;
+        if (res) freeaddrinfo(res);
+        return 0;
+    }
+    size_t n = 0;
+    for (struct addrinfo *ai = res; ai && n < max; ai = ai->ai_next) {
+        if (!ai->ai_addr || ai->ai_addrlen == 0 ||
+            (size_t)ai->ai_addrlen > sizeof(out[n].addr))
+            continue;
+        memset(&out[n], 0, sizeof(out[n]));
+        memcpy(&out[n].addr, ai->ai_addr, ai->ai_addrlen);
+        out[n].addrlen = (socklen_t)ai->ai_addrlen;
+        out[n].family = ai->ai_family;
+        out[n].socktype = ai->ai_socktype;
+        out[n].protocol = ai->ai_protocol;
+        n++;
+    }
+    freeaddrinfo(res);
+    return n;
+}
+
+static void dns_queue_remove_locked(dns_job_t *job) {
+    dns_job_t **pp = &g_dnsq_inflight;
+    while (*pp) {
+        if (*pp == job) {
+            *pp = job->next_inflight;
+            job->next_inflight = NULL;
+            return;
+        }
+        pp = &(*pp)->next_inflight;
+    }
+}
+
+static void dns_job_publish(dns_job_t *job, size_t count, int gai_err) {
+    pthread_mutex_lock(&job->mu);
+    job->count = count;
+    job->gai_err = gai_err;
+    job->done = 1;
+    pthread_cond_broadcast(&job->cv);
+    pthread_mutex_unlock(&job->mu);
+}
+
+static void *dns_worker_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_dnsq_mu);
+        dns_job_t *job = NULL;
+        int prio = 0;
+        while (!job) {
+            if (g_dnsq_head[0]) {
+                job = g_dnsq_head[0];
+                g_dnsq_head[0] = job->next_queue;
+                if (!g_dnsq_head[0]) g_dnsq_tail[0] = NULL;
+            } else if (g_dnsq_head[1] && g_dnsq_low_running < DNS_LOW_MAX_RUNNING) {
+                job = g_dnsq_head[1];
+                g_dnsq_head[1] = job->next_queue;
+                if (!g_dnsq_head[1]) g_dnsq_tail[1] = NULL;
+                prio = 1;
+                g_dnsq_low_running++;
+            } else {
+                pthread_cond_wait(&g_dnsq_cv, &g_dnsq_mu);
+            }
+        }
+        job->next_queue = NULL;
+        g_dnsq_pending--;
+        int skip = daemon_shutting_down() || job->waiters <= 0;
+        if (skip) {
+            /* Nobody is waiting (or the daemon is stopping): do not start a
+             * libc lookup. Unlink before waking so new callers cannot join. */
+            dns_queue_remove_locked(job);
+            if (prio) {
+                g_dnsq_low_running--;
+                if (g_dnsq_head[1]) pthread_cond_signal(&g_dnsq_cv);
+            }
+        }
+        pthread_mutex_unlock(&g_dnsq_mu);
+
+        if (skip) {
+            dns_job_publish(job, 0, EAI_AGAIN);
+            dns_job_unref(job);
+            continue;
+        }
+
+        int gai_err = 0;
+        size_t n = dns_getaddrinfo_copy(job->host, job->port, job->family,
+                                        job->socktype, job->protocol,
+                                        job->addrs, DNS_MAX_ADDRS, &gai_err);
+        dns_job_publish(job, n, gai_err);
+        pthread_mutex_lock(&g_dnsq_mu);
+        dns_queue_remove_locked(job);
+        if (prio) {
+            g_dnsq_low_running--;
+            if (g_dnsq_head[1]) pthread_cond_signal(&g_dnsq_cv);
+        }
+        pthread_mutex_unlock(&g_dnsq_mu);
+        dns_job_unref(job);
+    }
+    return NULL;
+}
+
+static void dns_queue_ensure_workers_locked(void) {
+    if (g_dnsq_started) return;
+    g_dnsq_started = 1;
+    for (int i = 0; i < DNS_RESOLVER_THREADS; i++) {
+        pthread_t tid;
+        if (pthread_create(&tid, NULL, dns_worker_main, NULL) == 0) {
+            pthread_detach(tid);
+            g_dnsq_workers++;
+        }
+    }
+    if (g_dnsq_workers == 0) {
+        /* Allow a later call to retry thread creation instead of failing
+         * every lookup for the process lifetime. */
+        g_dnsq_started = 0;
+        log_warn("DNS: failed to start resolver worker threads");
+    }
+}
+
+int dns_resolve_addrs(const char *host, const char *port, int family,
+                      int socktype, dns_addr_t *addrs, size_t max_addrs,
+                      int timeout_ms, unsigned flags) {
+    if (!host || !host[0] || !addrs || max_addrs == 0 ||
+        strlen(host) >= EAPP_MAX_HOSTNAME ||
+        (port && strlen(port) >= 16)) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (max_addrs > DNS_MAX_ADDRS) max_addrs = DNS_MAX_ADDRS;
+    if (!port) port = "";
+    if (timeout_ms <= 0) timeout_ms = DNS_DEFAULT_TIMEOUT_MS;
+    if (timeout_ms > DNS_MAX_TIMEOUT_MS) timeout_ms = DNS_MAX_TIMEOUT_MS;
+    if (daemon_shutting_down()) {
+        errno = ESHUTDOWN;
+        return -1;
+    }
+
+    int prio = (flags & DNS_RESOLVE_LOW_PRIORITY) ? 1 : 0;
+    dns_job_t *job = NULL;
+
+    pthread_mutex_lock(&g_dnsq_mu);
+    /* Coalesce with an identical in-flight lookup (queued or running). */
+    for (dns_job_t *j = g_dnsq_inflight; j; j = j->next_inflight) {
+        if (j->family == family && j->socktype == socktype &&
+            j->protocol == 0 && strcasecmp(j->host, host) == 0 &&
+            strcmp(j->port, port) == 0) {
+            job = j;
+            break;
+        }
+    }
+    if (job) {
+        atomic_fetch_add(&job->refs, 1);
+        job->waiters++;
+        pthread_mutex_unlock(&g_dnsq_mu);
+    } else {
+        dns_queue_ensure_workers_locked();
+        if (g_dnsq_workers == 0) {
+            pthread_mutex_unlock(&g_dnsq_mu);
+            errno = EAGAIN;
+            return -1;
+        }
+        if (g_dnsq_pending >= DNS_QUEUE_MAX) {
+            pthread_mutex_unlock(&g_dnsq_mu);
+            log_warn("DNS: resolver queue full, dropping lookup for %s", host);
+            errno = EAGAIN;
+            return -1;
+        }
+        job = calloc(1, sizeof(*job));
+        if (!job || dns_job_init(job, host, port, family, socktype, 0) != 0) {
+            free(job);
+            pthread_mutex_unlock(&g_dnsq_mu);
+            errno = ENOMEM;
+            return -1;
+        }
+        atomic_fetch_add(&job->refs, 1); /* waiter ref (queue holds one) */
+        job->waiters = 1;
+        job->next_inflight = g_dnsq_inflight;
+        g_dnsq_inflight = job;
+        if (g_dnsq_tail[prio]) g_dnsq_tail[prio]->next_queue = job;
+        else g_dnsq_head[prio] = job;
+        g_dnsq_tail[prio] = job;
+        g_dnsq_pending++;
+        pthread_cond_signal(&g_dnsq_cv);
+        pthread_mutex_unlock(&g_dnsq_mu);
+    }
+
+    uint64_t deadline = time_ms() + (uint64_t)timeout_ms;
+    int done = 0, gave_up = 0;
+    pthread_mutex_lock(&job->mu);
+    for (;;) {
+        if (job->done) { done = 1; break; }
+        if (daemon_shutting_down()) { gave_up = 1; break; }
+        uint64_t now = time_ms();
+        if (now >= deadline) { gave_up = 1; break; }
+        uint64_t remain = deadline - now;
+        long slice = remain > DNS_WAIT_SLICE_MS ? DNS_WAIT_SLICE_MS : (long)remain;
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += slice * 1000000L;
+        ts.tv_sec += ts.tv_nsec / 1000000000L;
+        ts.tv_nsec %= 1000000000L;
+        pthread_cond_timedwait(&job->cv, &job->mu, &ts);
+    }
+    size_t out = 0;
+    int gai_err = 0;
+    if (done) {
+        size_t take = job->count < max_addrs ? job->count : max_addrs;
+        for (size_t i = 0; i < take; i++) addrs[i] = job->addrs[i];
+        out = take;
+        gai_err = job->gai_err;
+    }
+    pthread_mutex_unlock(&job->mu);
+
+    /* Drop the waiter before releasing its ref so a queued job whose last
+     * waiter abandoned is skipped by the worker instead of running. */
+    pthread_mutex_lock(&g_dnsq_mu);
+    job->waiters--;
+    pthread_mutex_unlock(&g_dnsq_mu);
+    dns_job_unref(job);
+
+    if (out > 0) return (int)out;
+    if (daemon_shutting_down()) { errno = ESHUTDOWN; return -1; }
+    if (gave_up) { errno = ETIMEDOUT; return -1; }
+    if (gai_err == EAI_MEMORY) errno = ENOMEM;
+    else if (gai_err == EAI_AGAIN) errno = EAGAIN;
+    else if (gai_err == EAI_NONAME) errno = ENOENT;
+    else if (gai_err != 0) errno = EHOSTUNREACH;
+    else errno = ENOENT;
+    return -1;
+}
+
+/* ===== DNS Resolution =====
+ * Primary path is the async system resolver pool (getaddrinfo: multi-A,
+ * honors hosts and platform DNS caching, bounded/shutdown-aware). If it
+ * returns nothing we fall back to raw DNS over UDP against public resolvers,
+ * with a validating parser and a small TTL cache so repeated lookups for
+ * proxy/tunnel hosts do not block workers. */
 
 /* Build a wire-format query into pkt. Returns length or -1 on invalid name. */
 static int dns_build_query(const char *hostname, uint16_t tid, unsigned char *pkt,
@@ -403,18 +725,37 @@ static int dns_query_a_multi_udp(const char *hostname, const char *dns_server,
     return -1;
 }
 
-/* System resolver: gather IPv4 addresses. Returns count (0 on failure). */
+/* Copy a live cache entry for hostname into ips (up to max). Returns 0 when
+ * found, -1 on miss/expiry. */
+static int dns_cache_fill(const char *hostname, char ips[][16], size_t max,
+                          size_t *count) {
+    char cached[DNS_MAX_IPS][16] = {{0}};
+    size_t cached_n = 0;
+    int found = 0;
+    (void)dns_cache_lookup(hostname, cached, sizeof(cached) / sizeof(cached[0]),
+                           &cached_n, &found);
+    if (!found) return -1;
+    size_t n = cached_n < max ? cached_n : max;
+    for (size_t i = 0; i < n; i++) memcpy(ips[i], cached[i], 16);
+    *count = n;
+    return 0;
+}
+
+/* System resolver: gather IPv4 addresses through the async pool (bounded by
+ * DNS_SYSTEM_TIMEOUT_MS and abortable on shutdown). Returns count (0 on
+ * failure). */
 static size_t dns_system_lookup(const char *hostname, char ips[][16], size_t max) {
-    struct addrinfo hints = {0}, *res = NULL;
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(hostname, NULL, &hints, &res) != 0 || !res) return 0;
+    dns_addr_t addrs[DNS_MAX_IPS];
+    int an = dns_resolve_addrs(hostname, NULL, AF_INET, SOCK_STREAM,
+                               addrs, DNS_MAX_IPS, DNS_SYSTEM_TIMEOUT_MS, 0);
+    if (an <= 0) return 0;
 
     size_t found = 0;
-    for (struct addrinfo *ai = res; ai && found < max; ai = ai->ai_next) {
-        if (ai->ai_family != AF_INET || !ai->ai_addr) continue;
+    for (int i = 0; i < an && found < max; i++) {
+        if (addrs[i].family != AF_INET ||
+            addrs[i].addrlen < sizeof(struct sockaddr_in)) continue;
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)&addrs[i].addr;
         char buf[INET_ADDRSTRLEN] = {0};
-        struct sockaddr_in *sin = (struct sockaddr_in *)ai->ai_addr;
         if (!inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) continue;
         int dup = 0;
         for (size_t k = 0; k < found; k++)
@@ -423,8 +764,24 @@ static size_t dns_system_lookup(const char *hostname, char ips[][16], size_t max
         snprintf(ips[found], 16, "%s", buf);
         found++;
     }
-    freeaddrinfo(res);
     return found;
+}
+
+/* Lock the UDP fallback mutex in 100 ms slices so shutdown is observed even
+ * while another thread is querying public resolvers. */
+static int dns_udp_lock_shutdown(void) {
+    for (;;) {
+        if (daemon_shutting_down()) return -1;
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 100L * 1000000L;
+        ts.tv_sec += ts.tv_nsec / 1000000000L;
+        ts.tv_nsec %= 1000000000L;
+        int rc = pthread_mutex_timedlock(&g_dns_udp_mutex, &ts);
+        if (rc == 0) return 0;
+        if (rc == ETIMEDOUT || rc == EINTR) continue;
+        return -1;
+    }
 }
 
 static int dns_resolve_cached(const char *hostname, char ips[][16], size_t max,
@@ -433,42 +790,22 @@ static int dns_resolve_cached(const char *hostname, char ips[][16], size_t max,
     if (max == 0) { *count = 0; return -1; }
     *count = 0;
 
-    int found = 0;
-    size_t cached_n = 0;
-    char cached[DNS_MAX_IPS][16] = {{0}};
-    (void)dns_cache_lookup(hostname, cached, sizeof(cached) / sizeof(cached[0]),
-                           &cached_n, &found);
-    if (found) {
-        size_t n = cached_n < max ? cached_n : max;
-        for (size_t i = 0; i < n; i++) memcpy(ips[i], cached[i], 16);
-        *count = n;
-        return 0;
-    }
-
-    pthread_mutex_lock(&g_dns_resolve_mutex);
-    /* Re-check after acquiring the lookup lock: another thread may have just
-     * populated the cache for this host. */
-    found = 0;
-    cached_n = 0;
-    memset(cached, 0, sizeof(cached));
-    (void)dns_cache_lookup(hostname, cached, sizeof(cached) / sizeof(cached[0]),
-                           &cached_n, &found);
-    if (found) {
-        size_t n = cached_n < max ? cached_n : max;
-        for (size_t i = 0; i < n; i++) memcpy(ips[i], cached[i], 16);
-        *count = n;
-        pthread_mutex_unlock(&g_dns_resolve_mutex);
-        return 0;
-    }
-    if (daemon_shutting_down()) {
-        pthread_mutex_unlock(&g_dns_resolve_mutex);
-        return -1;
-    }
+    /* Cached entries still serve during shutdown. */
+    if (dns_cache_fill(hostname, ips, max, count) == 0) return 0;
+    if (daemon_shutting_down()) return -1;
 
     char tmp[DNS_MAX_IPS][16] = {{0}};
     size_t n = dns_system_lookup(hostname, tmp, DNS_MAX_IPS);
     uint32_t ttl = 60;
     if (n == 0 && !daemon_shutting_down()) {
+        /* Another waiter may already have completed the fallback while we
+         * were waking up. */
+        if (dns_cache_fill(hostname, ips, max, count) == 0) return 0;
+        if (dns_udp_lock_shutdown() != 0) return -1;
+        if (dns_cache_fill(hostname, ips, max, count) == 0) {
+            pthread_mutex_unlock(&g_dns_udp_mutex);
+            return 0;
+        }
         static const char *dns_servers[] = {"8.8.8.8", "1.1.1.1", "9.9.9.9"};
         for (size_t i = 0; i < sizeof(dns_servers) / sizeof(dns_servers[0]); i++) {
             if (daemon_shutting_down()) break;
@@ -476,23 +813,23 @@ static int dns_resolve_cached(const char *hostname, char ips[][16], size_t max,
                                       &n, &ttl) == 0 && n > 0)
                 break;
         }
+        if (n > 0) dns_cache_store(hostname, tmp, n, ttl);
+        pthread_mutex_unlock(&g_dns_udp_mutex);
     } else if (n > 0) {
+        dns_cache_store(hostname, tmp, n, ttl);
         log_debug("DNS(system): %s -> %s", hostname, tmp[0]);
     }
 
-    if (n > 0) dns_cache_store(hostname, tmp, n, ttl);
     if (n > 0) {
         size_t take = n < max ? n : max;
         for (size_t i = 0; i < take; i++) memcpy(ips[i], tmp[i], 16);
         *count = take;
         log_debug("DNS: %s -> %s (%zu records)", hostname, ips[0], n);
+        return 0;
     }
-    pthread_mutex_unlock(&g_dns_resolve_mutex);
-    if (n == 0) {
+    if (!daemon_shutting_down())
         log_warn("DNS: failed to resolve %s", hostname);
-        return -1;
-    }
-    return 0;
+    return -1;
 }
 
 int dns_resolve_a(const char *hostname, char *ip_out, size_t ip_out_len) {

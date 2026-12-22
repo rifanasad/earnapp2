@@ -48,6 +48,7 @@
 #define TUN_STREAM_BUF_CAP    (256u * 1024u)
 #define TUN_STREAM_IDLE_MS    60000ULL
 #define TUN_CONNECT_TIMEOUT_S 12
+#define TUN_DNS_RESOLVE_TIMEOUT_MS 5000
 #define TUN_MAX_DNS_INFLIGHT  16
 #define TUN_MAX_TIMELINE      12
 #define TUN_LIFETIME_MS       1800000ULL
@@ -884,30 +885,29 @@ static void *tun_opener_thread(void *arg) {
                 goto fail;
             }
         }
-        struct addrinfo hints;
-        memset(&hints, 0, sizeof(hints));
-        hints.ai_family = family;
-        hints.ai_socktype = SOCK_STREAM;
-        struct addrinfo *res = NULL;
-        int gai = getaddrinfo(req->host, NULL, &hints, &res);
-        if (gai != 0) {
-            snprintf(errmsg, sizeof(errmsg), "DNS failed: %s", gai_strerror(gai));
-            if (res) freeaddrinfo(res);
+        dns_addr_t dns_addrs[DNS_MAX_ADDRS];
+        int resolved = dns_resolve_addrs(req->host, NULL, family, SOCK_STREAM,
+                                         dns_addrs, DNS_MAX_ADDRS,
+                                         TUN_DNS_RESOLVE_TIMEOUT_MS,
+                                         DNS_RESOLVE_LOW_PRIORITY);
+        if (resolved < 0) {
+            snprintf(errmsg, sizeof(errmsg), "DNS failed: %s",
+                     daemon_shutting_down() ? "shutting down" :
+                     (errno == ETIMEDOUT ? "timed out" : "resolution failed"));
             goto fail;
         }
         tl_add(tl, &tl_count, TL_DNS, time_ms());
-        struct sockaddr_storage addrs[32];
-        socklen_t lens[32];
+        struct sockaddr_storage addrs[64];
+        socklen_t lens[64];
         int naddrs = 0;
-        for (struct addrinfo *ai = res; ai && naddrs < 32; ai = ai->ai_next) {
-            if ((int)ai->ai_family != family) continue;
-            if (!ai->ai_addr || ai->ai_addrlen == 0 ||
-                ai->ai_addrlen > sizeof(addrs[0])) continue;
-            memcpy(&addrs[naddrs], ai->ai_addr, ai->ai_addrlen);
-            lens[naddrs] = (socklen_t)ai->ai_addrlen;
+        for (int i = 0; i < resolved && naddrs < 64; i++) {
+            if (dns_addrs[i].family != family) continue;
+            if (dns_addrs[i].addrlen == 0 ||
+                (size_t)dns_addrs[i].addrlen > sizeof(addrs[0])) continue;
+            memcpy(&addrs[naddrs], &dns_addrs[i].addr, dns_addrs[i].addrlen);
+            lens[naddrs] = dns_addrs[i].addrlen;
             naddrs++;
         }
-        if (res) freeaddrinfo(res);
         if (naddrs == 0) {
             snprintf(errmsg, sizeof(errmsg), "DNS failed: no results");
             goto fail;
@@ -1122,27 +1122,29 @@ static void *tun_dns_thread(void *arg) {
 
     const char *dns_rt = req->has_resolve_type ? req->resolve_type : NULL;
     if (req->has_domain && req->domain[0] && dns_type_supported(dns_rt)) {
-        struct addrinfo hints;
-        memset(&hints, 0, sizeof(hints));
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        struct addrinfo *res = NULL;
-        if (getaddrinfo(req->domain, NULL, &hints, &res) == 0 && res) {
+        dns_addr_t res[DNS_MAX_ADDRS];
+        int rn = dns_resolve_addrs(req->domain, NULL, AF_UNSPEC, SOCK_STREAM,
+                                   res, DNS_MAX_ADDRS,
+                                   TUN_DNS_RESOLVE_TIMEOUT_MS,
+                                   DNS_RESOLVE_LOW_PRIORITY);
+        if (rn > 0) {
             lookup_ok = 1;
-            for (struct addrinfo *ai = res; ai && (n4 < 32 || n6 < 32);
-                 ai = ai->ai_next) {
+            for (int i = 0; i < rn && (n4 < 32 || n6 < 32); i++) {
                 char buf[INET6_ADDRSTRLEN];
-                if (ai->ai_family == AF_INET && n4 < 32) {
-                    struct sockaddr_in *s4 = (struct sockaddr_in *)ai->ai_addr;
+                if (res[i].family == AF_INET && n4 < 32 &&
+                    res[i].addrlen >= sizeof(struct sockaddr_in)) {
+                    const struct sockaddr_in *s4 =
+                        (const struct sockaddr_in *)&res[i].addr;
                     if (inet_ntop(AF_INET, &s4->sin_addr, buf, sizeof(buf)))
                         snprintf(v4[n4++], INET6_ADDRSTRLEN, "%s", buf);
-                } else if (ai->ai_family == AF_INET6 && n6 < 32) {
-                    struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)ai->ai_addr;
+                } else if (res[i].family == AF_INET6 && n6 < 32 &&
+                           res[i].addrlen >= sizeof(struct sockaddr_in6)) {
+                    const struct sockaddr_in6 *s6 =
+                        (const struct sockaddr_in6 *)&res[i].addr;
                     if (inet_ntop(AF_INET6, &s6->sin6_addr, buf, sizeof(buf)))
                         snprintf(v6[n6++], INET6_ADDRSTRLEN, "%s", buf);
                 }
             }
-            freeaddrinfo(res);
         }
     }
 
@@ -2060,7 +2062,7 @@ static void *tun_thread(void *arg) {
     }
     const char *sni = job->sni[0] ? job->sni : job->host;
     if (sock >= 0) {
-        a->ctx = tls_ctx_create(1, 0);
+        a->ctx = tls_ctx_create(1, 1);
         if (!a->ctx) {
             close(sock);
             sock = -1;

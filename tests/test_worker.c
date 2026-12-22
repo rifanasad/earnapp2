@@ -198,6 +198,7 @@ static int has_all(const char *frame, const char *a, const char *b, const char *
 
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
+    unsetenv("EAPP_TLS_SPKI_PINS");
     FILE *fp = fopen("tests/tmp_worker_ca.pem", "w");
     if (!fp) {
         fprintf(stderr, "cannot write test CA file\n");

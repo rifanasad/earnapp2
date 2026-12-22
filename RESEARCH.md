@@ -42,7 +42,8 @@ cert_pin.spki       : 5 SPKI pin SHA256 (base64) + signature
 expire              : 604800000 ms (7 hari)
 ```
 **Implikasi:** SDK asli melakukan **certificate pinning** pada control channel. Client kita
-hanya verifikasi CA standar (`tls_ctx_create(1)`), tidak pin.
+memiliki pinning lokal opsional (`EAPP_TLS_SPKI_PINS`, additive ke CA + hostname), tetapi pin
+cloud_config tetap diabaikan karena tidak terverifikasi dan basi; trust check aktif adalah CA + SAN.
 
 ---
 
@@ -87,7 +88,7 @@ Server **baru mengirim job kalau device melaporkan status menguntungkan**:
 | 2 | `status_get` response kita minimal: `bw:{}` kosong, tanpa `raw_bw`/`wifi_connected`/`ipv6_supported` | device dianggap tak layak → sedikit/0 job |
 | 3 | `tun_report`/`tun_ack`/`tun_fin` tidak dikirim | siklus job tidak dilaporkan |
 | 4 | `tunnel_redirect` diabaikan | server tak bisa mengarahkan control channel |
-| 5 | Tidak ada cert pinning | plane kontrol tidak sesuai perilaku SDK asli |
+| 5 | Cert pinning cloud tidak aktif (hanya pin lokal opsional) | plane kontrol tidak sepenuhnya sesuai perilaku SDK asli |
 | 6 | Backhaul assignment **sticky per source-IP ≥16 jam**, dan hanya untuk alamat residensial | rotasi UUID tidak membantu; IP residential yang menentukan |
 | 7 | `active_limit:2` | banyak device dalam 1 IP dibatasi scheduler, bukan cuma reputasi IP |
 | 8 | Relay policy asli hanya blokir TCP 25 + RFC1918/reserved | `tun` ke host publik sembarang wajar |
@@ -126,7 +127,7 @@ earnapp2/
    `fin`, timeline (`tun_report`) dan `tun_destroy` — `tunnel.c` (ADR-ish: `tun_report`/`tun_fin` lama
    tidak dikirim; memakai envelope `tun`/`tun_close` + update di luar envelope).
 4. `tunnel_redirect` menangani perpindahan control channel (host/port) — `worker.c`.
-5. Cert pinning tetap belum diterapkan (`pin_certs` diterima tanpa efek). `cert_pin.pins_list` di cloud_config datang lewat channel yang sama-sama mengandalkan verifikasi CA, signature-nya tidak diverifikasi (tidak ada kunci terpercaya di client), dan pin SPKI-nya (ts 2026-06) tidak cocok dengan chain `proxyjs.brdtnet.com`/`client.earnapp.com` saat ini (leaf, intermediate, root), jadi pinning fail-closed akan memutus control channel; verifikasi CA + hostname tetap aktif. Pin lokal/TOFU dengan rotasi eksplisit adalah langkah berikutnya bila pinning ingin diaktifkan.
+5. Cert pinning cloud tetap diabaikan. `cert_pin.pins_list` di cloud_config datang lewat channel yang sama-sama mengandalkan verifikasi CA, signature-nya tidak diverifikasi (tidak ada kunci terpercaya di client), dan pin SPKI-nya (ts 2026-06) tidak cocok dengan chain `proxyjs.brdtnet.com`/`client.earnapp.com` saat ini (leaf, intermediate, root), jadi pinning fail-closed terhadap pin itu akan memutus control channel. Client sekarang punya pinning lokal opsional lewat `EAPP_TLS_SPKI_PINS` (SPKI SHA-256, wildcard/exact, fail-closed saat env malformed) yang additive ke CA + hostname; pin cloud bisa diadopsi setelah ada jalur rotasi/verifikasi kunci yang tepercaya.
 6. Backhaul sticky per source-IP dan `active_limit:2` adalah kebijakan server, bukan bug client.
 
 ---

@@ -183,7 +183,7 @@ static int fetch_single_source(const char *url, proxy_type_t type, proxy_pool_t 
         snprintf(host, sizeof(host), "%s", p);
     }
 
-    tls_ctx_t *ctx = tls_ctx_create(1, 0);
+    tls_ctx_t *ctx = tls_ctx_create(1, 1);
     if (!ctx) return 0;
     /* Connect by resolved address but verify/SNI against the hostname. */
     tls_conn_t *conn = tls_connect(ctx, host, port, 15);
@@ -281,7 +281,7 @@ static int http_get_body(const char *url, buf_t *out) {
         return -1;
     }
 
-    tls_ctx_t *ctx = tls_ctx_create(1, 0);
+    tls_ctx_t *ctx = tls_ctx_create(1, 1);
     if (!ctx) return -1;
     tls_conn_t *conn = tls_connect_sni(ctx, ip, host, port, 20);
     if (!conn) {
@@ -713,7 +713,7 @@ static int proxy_probe_control(const proxy_t *proxy, int timeout_sec) {
         : http_connect_handshake(sock, PROXY_TEST_CONTROL_HOST, 443, timeout_sec);
     if (!ok) { close(sock); return 0; }
 
-    tls_ctx_t *ctx = tls_ctx_create(1, 0);
+    tls_ctx_t *ctx = tls_ctx_create(1, 1);
     if (!ctx) { close(sock); return 0; }
     tls_conn_t *conn = tls_attach_socket(ctx, sock, PROXY_TEST_CONTROL_HOST, timeout_sec);
     if (!conn) { tls_ctx_free(ctx); return 0; }
@@ -859,33 +859,32 @@ static int http_post_simple(const char *host, const char *path, const char *body
                             char *out, size_t outsz) {
     if (!host || !path || !body || !out || outsz < 2) return -1;
     if (daemon_shutting_down()) return -1;
-    struct addrinfo hints = {0}, *res = NULL;
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    int gai = getaddrinfo(host, "80", &hints, &res);
-    if (gai != 0) {
-        log_warn("http_post_simple: getaddrinfo(%s) failed: %s", host, gai_strerror(gai));
+    dns_addr_t resolved[4];
+    int rn = dns_resolve_addrs(host, "80", AF_INET, SOCK_STREAM, resolved, 4,
+                               5000, 0);
+    if (rn <= 0) {
+        log_warn("http_post_simple: resolve(%s) failed errno=%d", host, errno);
         return -1;
     }
 
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    int sock = socket(resolved[0].family, resolved[0].socktype,
+                      resolved[0].protocol);
     if (sock < 0) {
         log_warn("http_post_simple: socket failed errno=%d", errno);
-        freeaddrinfo(res);
         return -1;
     }
     int flags = fcntl(sock, F_GETFL, 0);
     if (flags < 0 || fcntl(sock, F_SETFL, flags | O_NONBLOCK) < 0) {
         log_warn("http_post_simple: fcntl failed errno=%d", errno);
-        close(sock); freeaddrinfo(res); return -1;
+        close(sock); return -1;
     }
 
-    int cres = connect(sock, res->ai_addr, res->ai_addrlen);
+    int cres = connect(sock, (struct sockaddr *)&resolved[0].addr,
+                       resolved[0].addrlen);
     if (cres < 0 && errno != EINPROGRESS) {
         log_warn("http_post_simple: connect(%s) failed errno=%d", host, errno);
-        close(sock); freeaddrinfo(res); return -1;
+        close(sock); return -1;
     }
-    freeaddrinfo(res);
     if (cres != 0) {
         uint64_t deadline = time_ms() + 10000ULL;
         int connected = 0;
