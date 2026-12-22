@@ -231,7 +231,7 @@ static void target_authority(const char *host, uint16_t port, char *out, size_t 
     }
 }
 
-static int worker_connect(worker_t *w) {
+int worker_session_connect(worker_t *w) {
     /* Stable route snapshot: rotation/tunnel failover may happen concurrently. */
     proxy_type_t route_type;
     char route_host[EAPP_MAX_HOSTNAME];
@@ -308,7 +308,7 @@ static int worker_connect(worker_t *w) {
     return 0;
 }
 
-static void worker_disconnect(worker_t *w) {
+void worker_session_disconnect(worker_t *w) {
     pthread_mutex_lock(&w->conn_lock);
     w->conn_fd = -1;
     pthread_mutex_unlock(&w->conn_lock);
@@ -317,13 +317,6 @@ static void worker_disconnect(worker_t *w) {
 }
 
 /* ===== Control-plane command handling ===== */
-
-enum {
-    WSESS_CONTINUE = 0,   /* keep the control session open */
-    WSESS_CLOSE,          /* transport/protocol error: reconnect with backoff */
-    WSESS_REDIRECT,       /* control target changed: reconnect now */
-    WSESS_DECLINE         /* server declined exit: cooldown after rotation */
-};
 
 static json_value_t *wc_json_get(json_value_t *obj, const char *key) {
     if (!obj || obj->type != JSON_OBJ || !key) return NULL;
@@ -459,28 +452,28 @@ static int handle_connect_cmd(worker_t *w, int is_call, long cookie, json_value_
         if (is_call) {
             if (send_ipc_result(w, "connect", cookie,
                                 "{\"err\":\"bad connect request\"}") != 0)
-                return WSESS_CLOSE;
+                return WORKER_SESSION_CLOSE;
         } else {
             log_debug("Worker %s: connect post rejected: bad connect request", w->uuid);
         }
-        return WSESS_CONTINUE;
+        return WORKER_SESSION_CONTINUE;
     }
     if (atomic_load(&w->tunnels) >= WORKER_MAX_TUNNELS) {
         if (is_call) {
             if (send_ipc_result(w, "connect", cookie,
                                 "{\"err\":\"too many tunnels\"}") != 0)
-                return WSESS_CLOSE;
+                return WORKER_SESSION_CLOSE;
         } else {
             log_debug("Worker %s: connect post rejected: too many tunnels", w->uuid);
         }
-        return WSESS_CONTINUE;
+        return WORKER_SESSION_CONTINUE;
     }
     if (is_call) {
         if (send_ipc_result(w, "connect", cookie, "null") != 0)
-            return WSESS_CLOSE;
+            return WORKER_SESSION_CLOSE;
     }
     tunnel_start(w, host, (int)port, sni);
-    return WSESS_CONTINUE;
+    return WORKER_SESSION_CONTINUE;
 }
 
 static void handle_cid_set(worker_t *w, json_value_t *m) {
@@ -547,17 +540,17 @@ static int handle_decline(worker_t *w, const char *dec_ip, const char *reason,
     return rotated;
 }
 
-static int worker_handle_message(worker_t *w, int opcode, buf_t *payload) {
+int worker_session_handle_message(worker_t *w, int opcode, buf_t *payload) {
     if (opcode == 0x8) {
         log_info("Worker %s: received close frame", w->uuid);
-        return WSESS_CLOSE;
+        return WORKER_SESSION_CLOSE;
     }
-    if (opcode != 0x1) return WSESS_CONTINUE;
-    if (!payload || !payload->data) return WSESS_CONTINUE;
+    if (opcode != 0x1) return WORKER_SESSION_CONTINUE;
+    if (!payload || !payload->data) return WORKER_SESSION_CONTINUE;
 
     json_value_t *msg = json_parse(buf_cstr(payload));
-    if (!msg) return WSESS_CONTINUE;
-    int action = WSESS_CONTINUE;
+    if (!msg) return WORKER_SESSION_CONTINUE;
+    int action = WORKER_SESSION_CONTINUE;
 
     const char *type = json_get_string(msg, "type");
     const char *cmd  = json_get_string(msg, "cmd");
@@ -566,7 +559,7 @@ static int worker_handle_message(worker_t *w, int opcode, buf_t *payload) {
     int is_call = type && strcmp(type, "ipc_call") == 0;
     int is_post = type && strcmp(type, "ipc_post") == 0;
 
-    if (!cmd) { json_free(msg); return WSESS_CONTINUE; }
+    if (!cmd) { json_free(msg); return WORKER_SESSION_CONTINUE; }
 
     if (is_call) {
         if (strcmp(cmd, "tunnel_init") == 0) {
@@ -582,7 +575,7 @@ static int worker_handle_message(worker_t *w, int opcode, buf_t *payload) {
                 EAPP_ARCH, EAPP_ARCH, EAPP_VERSION, EAPP_APPID, w->uuid);
             if (ilen > 0 && ilen < (int)sizeof(initmsg) &&
                 send_ipc_result(w, "tunnel_init", cookie, initmsg) != 0)
-                action = WSESS_CLOSE;
+                action = WORKER_SESSION_CLOSE;
             if (!w->direct) {
                 pthread_mutex_lock(&w->conn_lock);
                 size_t pi = w->proxy_pool_idx;
@@ -595,7 +588,7 @@ static int worker_handle_message(worker_t *w, int opcode, buf_t *payload) {
         } else if (strcmp(cmd, "cid_set") == 0) {
             handle_cid_set(w, m);
             if (send_ipc_result(w, "cid_set", cookie, "null") != 0)
-                action = WSESS_CLOSE;
+                action = WORKER_SESSION_CLOSE;
         } else if (strcmp(cmd, "status_get") == 0) {
             device_status_t st;
             status_sample(&st);
@@ -603,16 +596,16 @@ static int worker_handle_message(worker_t *w, int opcode, buf_t *payload) {
             char body[2048];
             if (status_build_get_reply(&st, body, sizeof body) == 0) {
                 if (send_ipc_result(w, "status_get", cookie, body) != 0)
-                    action = WSESS_CLOSE;
+                    action = WORKER_SESSION_CLOSE;
             }
         } else if (strcmp(cmd, "connect") == 0) {
             action = handle_connect_cmd(w, 1, cookie, m);
         } else if (strcmp(cmd, "consent") == 0) {
             if (send_ipc_result(w, "consent", cookie, "{\"consent\":true}") != 0)
-                action = WSESS_CLOSE;
+                action = WORKER_SESSION_CLOSE;
         } else if (strcmp(cmd, "tunnel_redirect") == 0) {
             if (send_ipc_result(w, "tunnel_redirect", cookie, "null") != 0) {
-                action = WSESS_CLOSE;
+                action = WORKER_SESSION_CLOSE;
             } else {
                 const char *nh = json_get_string(m, "host");
                 if (nh && nh[0]) {
@@ -625,7 +618,7 @@ static int worker_handle_message(worker_t *w, int opcode, buf_t *payload) {
                         pthread_mutex_unlock(&w->conn_lock);
                         log_info("Worker %s: redirect control channel to %s:%u",
                                  w->uuid, rhost, (unsigned)rport);
-                        action = WSESS_REDIRECT;
+                        action = WORKER_SESSION_REDIRECT;
                     } else {
                         log_warn("Worker %s: invalid tunnel_redirect target", w->uuid);
                     }
@@ -635,7 +628,7 @@ static int worker_handle_message(worker_t *w, int opcode, buf_t *payload) {
             /* Unknown ipc_call: the reference enumerates an explicit set and
              * replies null to callers for commands outside it. */
             if (send_ipc_result(w, cmd, cookie, "null") != 0)
-                action = WSESS_CLOSE;
+                action = WORKER_SESSION_CLOSE;
         }
     } else if (is_post) {
         if (strcmp(cmd, "connect") == 0) {
@@ -657,7 +650,7 @@ static int worker_handle_message(worker_t *w, int opcode, buf_t *payload) {
                 }
             }
             (void)handle_decline(w, dec_ip, reason, cooldown_ms);
-            action = WSESS_DECLINE;
+            action = WORKER_SESSION_DECLINE;
         }
     }
 
@@ -667,7 +660,7 @@ static int worker_handle_message(worker_t *w, int opcode, buf_t *payload) {
 
 /* ===== status_send heartbeat (the earning path the old client lacked) ===== */
 
-static int send_status_heartbeat(worker_t *w) {
+int worker_session_send_heartbeat(worker_t *w) {
     device_status_t st;
     status_sample(&st);
     st.num_streams = (long)atomic_load(&w->active_streams);
@@ -741,13 +734,13 @@ static void *worker_main(void *arg) {
         }
         if (daemon_shutting_down()) break;
 
-        int action = WSESS_CLOSE;
+        int action = WORKER_SESSION_CLOSE;
         int connected = 0;
         int got_frame = 0;
         uint64_t session_start = 0;
         w->running = 1;
 
-        if (worker_connect(w) == 0) {
+        if (worker_session_connect(w) == 0) {
             connected = 1;
             session_start = time_ms();
 
@@ -762,9 +755,9 @@ static void *worker_main(void *arg) {
             while (w->running && !daemon_shutting_down()) {
                 uint64_t now = time_ms();
                 if (now >= next_beat) {
-                    if (send_status_heartbeat(w) != 0) {
+                    if (worker_session_send_heartbeat(w) != 0) {
                         log_warn("Worker %s: status_send failed", w->uuid);
-                        action = WSESS_CLOSE;
+                        action = WORKER_SESSION_CLOSE;
                         w->running = 0;
                         break;
                     }
@@ -781,7 +774,7 @@ static void *worker_main(void *arg) {
 
                 int opcode = 0;
                 buf_t payload;
-                if (buf_init(&payload, 1024) != 0) { action = WSESS_CLOSE; break; }
+                if (buf_init(&payload, 1024) != 0) { action = WORKER_SESSION_CLOSE; break; }
                 int rr = ws_recv_frame(w->ws_conn, &opcode, &payload,
                                        WORKER_RECV_POLL_S);
                 if (rr == -2) { buf_free(&payload); continue; }
@@ -791,33 +784,33 @@ static void *worker_main(void *arg) {
                     else
                         log_warn("Worker %s: connection lost", w->uuid);
                     buf_free(&payload);
-                    action = WSESS_CLOSE;
+                    action = WORKER_SESSION_CLOSE;
                     break;
                 }
                 got_frame = 1;
-                action = worker_handle_message(w, opcode, &payload);
+                action = worker_session_handle_message(w, opcode, &payload);
                 __atomic_store_n(&w->last_activity_ms, time_ms(), __ATOMIC_RELAXED);
                 buf_free(&payload);
-                if (action != WSESS_CONTINUE) {
+                if (action != WORKER_SESSION_CONTINUE) {
                     w->running = 0;
                     break;
                 }
             }
             if (daemon_shutting_down()) break;
         } else {
-            action = WSESS_CLOSE;
+            action = WORKER_SESSION_CLOSE;
         }
 
-        worker_disconnect(w);
+        worker_session_disconnect(w);
         w->running = 0;
         if (daemon_shutting_down()) break;
 
-        if (action == WSESS_REDIRECT) {
+        if (action == WORKER_SESSION_REDIRECT) {
             backoff_s = 1;
             continue;
         }
 
-        if (action == WSESS_DECLINE) {
+        if (action == WORKER_SESSION_DECLINE) {
             backoff_s = 1;
             uint64_t until = w->cooldown_until_ms;
             w->cooldown_until_ms = 0;

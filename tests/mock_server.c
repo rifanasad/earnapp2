@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -18,7 +19,7 @@
 struct mock_server {
     int listen_fd;
     int use_tls;
-    volatile int stop;
+    atomic_int stop;
     uint16_t port;
     SSL_CTX *ctx;
     mock_handler_fn fn;
@@ -50,7 +51,7 @@ static SSL_CTX *server_ctx_from_embedded_cert(void) {
 
 static void *server_thread(void *p) {
     mock_server_t *srv = (mock_server_t *)p;
-    while (!srv->stop) {
+    while (!atomic_load(&srv->stop)) {
         struct pollfd pfd = { .fd = srv->listen_fd, .events = POLLIN };
         int pr = poll(&pfd, 1, 50);
         if (pr <= 0) continue;
@@ -93,6 +94,7 @@ mock_server_t *mock_server_start(int use_tls, mock_handler_fn fn, void *arg,
     srv->arg = arg;
     srv->use_tls = use_tls;
     srv->listen_fd = -1;
+    atomic_init(&srv->stop, 0);
 
     if (use_tls) {
         srv->ctx = server_ctx_from_embedded_cert();
@@ -135,7 +137,7 @@ mock_server_t *mock_server_start(int use_tls, mock_handler_fn fn, void *arg,
 
 void mock_server_stop(mock_server_t *srv) {
     if (!srv) return;
-    srv->stop = 1;
+    atomic_store(&srv->stop, 1);
     pthread_join(srv->thread, NULL);
     close(srv->listen_fd);
     SSL_CTX_free(srv->ctx);

@@ -333,6 +333,7 @@ static int dns_query_a_multi_udp(const char *hostname, const char *dns_server,
                                  char ips[][16], size_t max_ips, size_t *count,
                                  uint32_t *ttl_out) {
     *count = 0;
+    if (daemon_shutting_down()) return -1;
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
     if (sock < 0) return -1;
 
@@ -353,6 +354,7 @@ static int dns_query_a_multi_udp(const char *hostname, const char *dns_server,
     int qlen = dns_build_query(hostname, tid, pkt, sizeof(pkt));
     if (qlen < 0) { close(sock); return -1; }
 
+    if (daemon_shutting_down()) { close(sock); return -1; }
     if (sendto(sock, pkt, (size_t)qlen, 0,
                (struct sockaddr *)&dns_addr, sizeof(dns_addr)) < 0) {
         close(sock);
@@ -362,11 +364,19 @@ static int dns_query_a_multi_udp(const char *hostname, const char *dns_server,
     unsigned char resp[1500];
     uint64_t deadline = time_ms() + DNS_UDP_TIMEOUT_MS;
     for (;;) {
+        if (daemon_shutting_down()) { close(sock); return -1; }
         uint64_t now = time_ms();
         if (now >= deadline) break;
+        /* Poll in short slices so daemon shutdown is observed promptly. */
+        uint64_t remain = deadline - now;
+        int slice = remain > 250 ? 250 : (int)remain;
         struct pollfd pfd = { .fd = sock, .events = POLLIN };
-        int pr = poll(&pfd, 1, (int)(deadline - now));
-        if (pr <= 0) break; /* timeout or signal */
+        int pr = poll(&pfd, 1, slice);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) continue; /* slice timeout: re-check deadline/shutdown */
         struct sockaddr_in from = {0};
         socklen_t fromlen = sizeof(from);
         ssize_t rlen = recvfrom(sock, resp, sizeof(resp), 0,
@@ -450,18 +460,23 @@ static int dns_resolve_cached(const char *hostname, char ips[][16], size_t max,
         pthread_mutex_unlock(&g_dns_resolve_mutex);
         return 0;
     }
+    if (daemon_shutting_down()) {
+        pthread_mutex_unlock(&g_dns_resolve_mutex);
+        return -1;
+    }
 
     char tmp[DNS_MAX_IPS][16] = {{0}};
     size_t n = dns_system_lookup(hostname, tmp, DNS_MAX_IPS);
     uint32_t ttl = 60;
-    if (n == 0) {
+    if (n == 0 && !daemon_shutting_down()) {
         static const char *dns_servers[] = {"8.8.8.8", "1.1.1.1", "9.9.9.9"};
         for (size_t i = 0; i < sizeof(dns_servers) / sizeof(dns_servers[0]); i++) {
+            if (daemon_shutting_down()) break;
             if (dns_query_a_multi_udp(hostname, dns_servers[i], tmp, DNS_MAX_IPS,
                                       &n, &ttl) == 0 && n > 0)
                 break;
         }
-    } else {
+    } else if (n > 0) {
         log_debug("DNS(system): %s -> %s", hostname, tmp[0]);
     }
 

@@ -19,6 +19,12 @@ TUNNEL_TEST_BIN := tests/run_tunnel_tests
 TUNNEL_TEST_OBJ := tests/obj/test_tunnel.o tests/obj/mock_server.o
 TUNNEL_TEST_DEPS := obj/tunnel.o obj/common.o obj/tls.o obj/ws.o obj/net.o obj/util.o obj/status.o
 
+WORKER_TEST_BIN := tests/run_worker_tests
+WORKER_TEST_OBJ := tests/obj/test_worker.o tests/obj/mock_server.o
+WORKER_TEST_DEPS := obj/worker.o obj/tunnel.o obj/proxy.o obj/registration.o \
+                    obj/registry.o obj/config.o obj/common.o obj/tls.o obj/ws.o \
+                    obj/net.o obj/util.o obj/status.o
+
 all: $(BIN)
 
 $(BIN): $(OBJ)
@@ -43,15 +49,19 @@ $(TEST_BIN): $(TEST_OBJ) $(TEST_DEPS)
 $(TUNNEL_TEST_BIN): $(TUNNEL_TEST_OBJ) $(TUNNEL_TEST_DEPS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-test: $(TEST_BIN) $(TUNNEL_TEST_BIN)
+$(WORKER_TEST_BIN): $(WORKER_TEST_OBJ) $(WORKER_TEST_DEPS)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+test: $(TEST_BIN) $(TUNNEL_TEST_BIN) $(WORKER_TEST_BIN)
 	./$(TEST_BIN)
 	./$(TUNNEL_TEST_BIN)
+	./$(WORKER_TEST_BIN)
 
 install: $(BIN)
 	install -m 755 $(BIN) /usr/local/bin/$(BIN)
 	@echo "Installed /usr/local/bin/$(BIN)"
 
 clean:
-	rm -rf obj tests/obj $(BIN) $(TEST_BIN) $(TUNNEL_TEST_BIN)
+	rm -rf obj tests/obj $(BIN) $(TEST_BIN) $(TUNNEL_TEST_BIN) $(WORKER_TEST_BIN)
 
 .PHONY: all clean install test

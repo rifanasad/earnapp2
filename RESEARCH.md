@@ -115,7 +115,7 @@ earnapp2/
     registry.c            # nodes.txt I/O + helper file atomik
     util.c                # logging + waktu
     main.c                # argv (-n/--new, -c/--country, --direct), sinyal shutdown
-  tests/                  # test_main.c + test_tunnel.c + mock_server.c
+  tests/                  # test_main.c + test_tunnel.c + test_worker.c + mock_server.c
   Makefile                # -std=c11 -O2 -Wall -Wextra, -lssl -lcrypto -lpthread -ldl -lz
 ```
 
@@ -126,7 +126,7 @@ earnapp2/
    `fin`, timeline (`tun_report`) dan `tun_destroy` — `tunnel.c` (ADR-ish: `tun_report`/`tun_fin` lama
    tidak dikirim; memakai envelope `tun`/`tun_close` + update di luar envelope).
 4. `tunnel_redirect` menangani perpindahan control channel (host/port) — `worker.c`.
-5. Cert pinning tetap belum diterapkan (`pin_certs` diterima tanpa efek) — lihat batasan.
+5. Cert pinning tetap belum diterapkan (`pin_certs` diterima tanpa efek). `cert_pin.pins_list` di cloud_config datang lewat channel yang sama-sama mengandalkan verifikasi CA, signature-nya tidak diverifikasi (tidak ada kunci terpercaya di client), dan pin SPKI-nya (ts 2026-06) tidak cocok dengan chain `proxyjs.brdtnet.com`/`client.earnapp.com` saat ini (leaf, intermediate, root), jadi pinning fail-closed akan memutus control channel; verifikasi CA + hostname tetap aktif. Pin lokal/TOFU dengan rotasi eksplisit adalah langkah berikutnya bila pinning ingin diaktifkan.
 6. Backhaul sticky per source-IP dan `active_limit:2` adalah kebijakan server, bukan bug client.
 
 ---

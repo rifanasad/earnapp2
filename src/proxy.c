@@ -1235,7 +1235,7 @@ int proxy_pool_load(const char *path, proxy_pool_t *pool) {
      * Read the ban file once, sort it, then binary-search each proxy. */
     char (*ban_list)[64] = NULL;
     size_t ban_count = 0, ban_cap = 0;
-    FILE *bf = fopen("proxies_banned.txt", "r");
+    FILE *bf = fopen(EAPP_BANNED_FILE, "r");
     if (bf) {
         char bline[128];
         while (fgets(bline, sizeof(bline), bf)) {
@@ -1333,7 +1333,7 @@ void proxy_pool_ban(proxy_pool_t *pool, const char *host, uint16_t port) {
             char entry[EAPP_MAX_HOSTNAME + 16];
             int n = snprintf(entry, sizeof(entry), "%s:%u", host, (unsigned)port);
             if (n > 0 && n < (int)sizeof(entry))
-                file_append_line("proxies_banned.txt", entry);
+                file_append_line(EAPP_BANNED_FILE, entry);
             persisted = 1;
         }
     }
@@ -1341,7 +1341,7 @@ void proxy_pool_ban(proxy_pool_t *pool, const char *host, uint16_t port) {
 
 int proxy_pool_is_banned(const char *host, uint16_t port) {
     if (!host || port == 0) return 0;
-    FILE *f = fopen("proxies_banned.txt", "r");
+    FILE *f = fopen(EAPP_BANNED_FILE, "r");
     if (!f) return 0;
     char line[256];
     int banned = 0;

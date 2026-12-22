@@ -17,3 +17,4 @@ oldcid
 tests/obj/
 tests/run_tests
 tests/run_tunnel_tests
+tests/run_worker_tests

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "eapp.h"
 #include "mock_server.h"
+#include "test_cert.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,6 +9,7 @@
 #include <stdarg.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <signal.h>
 #include <errno.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -547,6 +549,62 @@ static void test_tls_read_until_boundary(void) {
     }
 }
 
+/* ===== TLS verification (CA store + hostname / IP SAN) ===== */
+
+typedef struct {
+    atomic_int accepted;
+} tls_verify_scenario_t;
+
+static void tls_drain_handler(void *arg, int fd, SSL *ssl) {
+    tls_verify_scenario_t *sc = (tls_verify_scenario_t *)arg;
+    atomic_fetch_add(&sc->accepted, 1);
+    if (ssl) {
+        char buf[256];
+        while (SSL_read(ssl, buf, sizeof(buf)) > 0) { }
+    }
+    (void)fd;
+}
+
+static void test_tls_verify(void) {
+    FILE *fp = fopen("tests/tmp_verify_ca.pem", "w");
+    CHECK(fp != NULL, "write verify CA temp file");
+    if (!fp) return;
+    fputs(TEST_CERT_PEM, fp);
+    fclose(fp);
+    setenv("SSL_CERT_FILE", "tests/tmp_verify_ca.pem", 1);
+
+    tls_verify_scenario_t sc;
+    atomic_init(&sc.accepted, 0);
+    uint16_t port = 0;
+    mock_server_t *srv = mock_server_start(1, tls_drain_handler, &sc, &port);
+    CHECK(srv != NULL, "tls verify mock server start");
+    if (srv) {
+        tls_ctx_t *ctx = tls_ctx_create(1, 0);
+        CHECK(ctx != NULL, "verified TLS ctx create");
+        if (ctx) {
+            tls_conn_t *conn = tls_connect_sni(ctx, "127.0.0.1", "127.0.0.1", port, 5);
+            CHECK(conn != NULL, "verified TLS accepts matching IP SAN");
+            if (conn) tls_close(conn);
+
+            conn = tls_connect_sni(ctx, "127.0.0.1", "localhost", port, 5);
+            CHECK(conn != NULL, "verified TLS accepts matching DNS SAN");
+            if (conn) tls_close(conn);
+
+            conn = tls_connect_sni(ctx, "127.0.0.1", "wrong.invalid", port, 5);
+            CHECK(conn == NULL, "verified TLS rejects hostname mismatch");
+            if (conn) tls_close(conn);
+
+            tls_ctx_free(ctx);
+        }
+        mock_server_stop(srv);
+        CHECK(atomic_load(&sc.accepted) >= 2,
+              "verified handshakes reached mock handler (got %d)",
+              atomic_load(&sc.accepted));
+    }
+    unsetenv("SSL_CERT_FILE");
+    unlink("tests/tmp_verify_ca.pem");
+}
+
 /* ===== WebSocket tests ===== */
 
 static size_t ws_build_frame(unsigned char *out, int fin, int opcode,
@@ -960,8 +1018,18 @@ static void test_shutdown_predicates(void) {
         close(sv[0]);
         close(sv[1]);
     }
-    g_test_shutdown = 0;
     CHECK(pool.proxies[0].alive == 1, "shutdown path leaves pool untouched");
+    /* DNS must short-circuit once shutdown is requested, without waiting on
+     * resolvers or blocking on getaddrinfo. */
+    dns_cache_clear();
+    char dns_ip[16] = {0};
+    uint64_t dns_t0 = time_ms();
+    int dns_rc = dns_resolve_a("shutdown-check.invalid", dns_ip, sizeof(dns_ip));
+    uint64_t dns_elapsed = time_ms() - dns_t0;
+    CHECK(dns_rc == -1, "dns_resolve_a aborts on shutdown (rc=%d)", dns_rc);
+    CHECK(dns_elapsed < 500, "shutdown DNS abort is prompt (%llu ms)",
+          (unsigned long long)dns_elapsed);
+    g_test_shutdown = 0;
     proxy_pool_free(&pool);
 }
 
@@ -1020,12 +1088,14 @@ static void test_files_registry_config(void) {
 }
 
 int main(void) {
+    signal(SIGPIPE, SIG_IGN);
     test_buffers();
     test_json();
     test_dns_parser();
     test_net_handshakes();
     test_http_client();
     test_tls_read_until_boundary();
+    test_tls_verify();
     test_websocket();
     test_status_module();
     test_proxy_validation();

@@ -50,10 +50,7 @@
 /* ===== Local files (project-local, never /etc) ===== */
 #define EAPP_REGISTRY_FILE    "nodes.txt"
 #define EAPP_PROXY_FILE       "proxies.txt"
-#define EAPP_US_POOL_FILE     "us_pool.txt"
 #define EAPP_BANNED_FILE      "proxies_banned.txt"
-#define EAPP_CONSENT_FILE     "consent"
-#define EAPP_OLDCID_FILE      "oldcid"
 #define EAPP_NEW_NODE_URLS_FILE "new_node_urls.txt"
 
 #define EAPP_MAX_HOSTNAME     256
@@ -62,8 +59,6 @@
 #define EAPP_MAX_PROXY_LINE   128
 #define EAPP_MAX_LOG_LINE     512
 #define EAPP_MAX_CID          300
-
-#define EAPP_DEFAULT_NODES    25
 
 /* ===== Types ===== */
 
@@ -102,7 +97,13 @@ typedef struct {
 typedef struct {
     SSL_CTX *ctx;
     int verify_hostname;
-    int pin_certs;           /* SPKI pinning (SDK behaviour) */
+    int pin_certs;           /* Reserved SPKI-pin flag: accepted for API
+                              * compatibility, not enforced. Cloud-config pins
+                              * arrive over the same CA-verified channel, their
+                              * signature has no trusted verification key here,
+                              * and the current pins are stale vs live chains;
+                              * fail-closed pinning would break the control
+                              * channel. CA + hostname verification is active. */
 } tls_ctx_t;
 
 typedef struct {
@@ -403,6 +404,30 @@ typedef struct worker {
     tls_ctx_t *tls_ctx;
     tls_conn_t *ws_conn;
 } worker_t;
+
+/* ===== Control-plane session (one worker) =====
+ * Exported so the session state machine can be driven without the full daemon
+ * (worker_main uses the same entry points). Action codes:
+ *   CONTINUE keep session open, CLOSE reconnect with backoff, REDIRECT
+ *   control target changed (reconnect now), DECLINE rotate + cooldown. */
+typedef enum {
+    WORKER_SESSION_CONTINUE = 0,
+    WORKER_SESSION_CLOSE,
+    WORKER_SESSION_REDIRECT,
+    WORKER_SESSION_DECLINE
+} worker_session_action_t;
+
+/* Connect TLS + WebSocket to the worker's control target (direct or via the
+ * snapshotted proxy route). Returns 0 on success, -1 on failure. Caller must
+ * have initialized conn_lock, set direct/uuid/control_host/control_port, and
+ * must have no live session (ws_conn/tls_ctx NULL; disconnect first). */
+int  worker_session_connect(worker_t *w);
+void worker_session_disconnect(worker_t *w);
+/* Send one status_send heartbeat on the live session. 0 ok, -1 failure. */
+int  worker_session_send_heartbeat(worker_t *w);
+/* Dispatch one received frame. Returns worker_session_action_t as int.
+ * Requires a live ws_conn; not safe to call concurrently on one worker. */
+int  worker_session_handle_message(worker_t *w, int opcode, buf_t *payload);
 
 /* Give this worker its own alive exit from the pool. Returns 0 on success,
  * -1 when no usable exit is left. Implemented in worker.c. */
