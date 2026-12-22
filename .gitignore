@@ -1,0 +1,16 @@
+# build artifacts
+obj/
+earnappd
+
+# live state / credentials (never commit)
+nodes.txt
+proxies.txt
+proxies_banned.txt
+new_node_urls.txt
+consent
+oldcid
+*.log
+*.bak
+
+# editor / tooling
+.slim/

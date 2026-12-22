@@ -1,0 +1,368 @@
+#ifndef EAPP_H
+#define EAPP_H
+
+/* ============================================================================
+ * eapp.h — unified header for the EarnApp (Bright Data SDK) peer reimplementation.
+ *
+ * Ground truth: /root/earnapp/RESEARCH.md (public RE of the official SDK).
+ * Pure C11 + OpenSSL + pthreads. No external deps. No Python/Node glue.
+ * ==========================================================================*/
+
+#include <stdint.h>
+#include <stddef.h>
+#include <time.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <openssl/ssl.h>
+#include <openssl/err.h>
+#include <openssl/rand.h>
+#include <openssl/x509.h>
+
+/* ===== Identity / infra constants (verified from official SDK) ===== */
+#define EAPP_VERSION          "1.665.73"
+#define EAPP_APPID            "node_earnapp.com"
+#define EAPP_APPID_ALIAS      "f5-ecd7-94cb-3556"  /* required for alias_compute */
+#define EAPP_UA               "Luminati/1.665.73 (sdk; )"
+#define EAPP_OS               "Debian GNU/Linux 12"
+#define EAPP_ARCH             "arm64"
+
+/* Control channel (WSS). proxyjs.brdtnet.com resolves to AWS Global Accelerator. */
+#define EAPP_TLS_HOST         "proxyjs.brdtnet.com"
+#define EAPP_TLS_PORT         443
+/* Fallback domain from cloud_config.proxyjs_domains_a1 */
+#define EAPP_TLS_HOST_A1      "p.l-conn.net"
+/* Agent/echo config host */
+#define EAPP_CLIENT_HOST      "client.earnapp.com"
+/* Some networks/ISPs block the direct AWS IPs behind client.earnapp.com while
+ * earnapp.com fronted by Cloudflare works. Reaching the same endpoints through
+ * that front with the original Host header returns identical responses
+ * (verified live: {"ip_blocked":false} / {"ok":1}). */
+#define EAPP_CLIENT_FRONT     "www.earnapp.com"
+/* Telemetry host (cloud_config.perr_domains) */
+#define EAPP_PERR_HOST        "perr.bright-sdk.com"
+#define EAPP_PERR_HOST_ALT1   "perr.l-agent.me"
+#define EAPP_PERR_HOST_ALT2   "perr.l-err.biz"
+/* Config endpoints (unauthenticated) */
+#define EAPP_SDK_CONFIG_URL   "https://clientsdk.bright-sdk.com/sdk_config.json"
+#define EAPP_CLOUD_CONFIG_URL "https://cdn-cloud.b-cdn.net/static/cloud_config.dat"
+
+/* ===== Local files (project-local, never /etc) ===== */
+#define EAPP_REGISTRY_FILE    "nodes.txt"
+#define EAPP_PROXY_FILE       "proxies.txt"
+#define EAPP_US_POOL_FILE     "us_pool.txt"
+#define EAPP_BANNED_FILE      "proxies_banned.txt"
+#define EAPP_CONSENT_FILE     "consent"
+#define EAPP_OLDCID_FILE      "oldcid"
+#define EAPP_NEW_NODE_URLS_FILE "new_node_urls.txt"
+
+#define EAPP_MAX_HOSTNAME     256
+#define EAPP_MAX_UUID         64
+#define EAPP_MAX_URL          512
+#define EAPP_MAX_PROXY_LINE   128
+#define EAPP_MAX_LOG_LINE     512
+#define EAPP_MAX_CID          300
+
+#define EAPP_DEFAULT_NODES    25
+
+/* ===== Types ===== */
+
+typedef enum { PROXY_HTTP = 0, PROXY_SOCKS5 = 1 } proxy_type_t;
+
+typedef struct {
+    proxy_type_t type;
+    char host[EAPP_MAX_HOSTNAME];
+    uint16_t port;
+    double latency;          /* seconds, from validation */
+    time_t last_check;
+    int alive;               /* passed control+data-plane probe */
+    int banned;              /* EarnApp decline verdict or persistent ban */
+    int success;             /* times EarnApp's gate accepted this exit */
+    int geo_ok;              /* country verified against allow-list/blocklist */
+} proxy_t;
+
+typedef struct {
+    proxy_t *proxies;
+    size_t count;
+    size_t capacity;
+} proxy_pool_t;
+
+typedef struct {
+    char *data;
+    size_t len;
+    size_t capacity;
+} buf_t;
+
+typedef struct {
+    SSL *ssl;
+    int sock;
+    buf_t ws_pending;        /* leftover bytes after WS handshake */
+} tls_conn_t;
+
+typedef struct {
+    SSL_CTX *ctx;
+    int verify_hostname;
+    int pin_certs;           /* SPKI pinning (SDK behaviour) */
+} tls_ctx_t;
+
+typedef struct {
+    int status_code;
+    buf_t headers;
+    buf_t body;
+} http_resp_t;
+
+/* ===== Logging ===== */
+typedef enum { LOG_DEBUG = 0, LOG_INFO = 1, LOG_WARN = 2, LOG_ERROR = 3 } log_level_t;
+void log_init(log_level_t level);
+void log_msg(log_level_t level, const char *fmt, ...);
+#define log_debug(fmt, ...) log_msg(LOG_DEBUG, fmt, ##__VA_ARGS__)
+#define log_info(fmt, ...)  log_msg(LOG_INFO,  fmt, ##__VA_ARGS__)
+#define log_warn(fmt, ...)  log_msg(LOG_WARN,  fmt, ##__VA_ARGS__)
+#define log_error(fmt, ...) log_msg(LOG_ERROR, fmt, ##__VA_ARGS__)
+
+uint64_t time_ms(void);
+void sleep_ms(long ms);
+
+/* ===== Buffer ===== */
+int  buf_init(buf_t *b, size_t cap);
+void buf_free(buf_t *b);
+int  buf_append(buf_t *b, const void *data, size_t len);
+int  buf_append_str(buf_t *b, const char *s);
+
+/* ===== DNS ===== */
+int dns_resolve_a(const char *hostname, char *ip_out, size_t len);
+int dns_resolve_a_multi(const char *hostname, char **ips, size_t max, size_t *count);
+
+/* ===== TLS / WS ===== */
+tls_ctx_t *tls_ctx_create(int verify_hostname, int pin_certs);
+void tls_ctx_free(tls_ctx_t *ctx);
+tls_conn_t *tls_connect(tls_ctx_t *ctx, const char *host, uint16_t port, int timeout_sec);
+tls_conn_t *tls_connect_sni(tls_ctx_t *ctx, const char *connect_host, const char *sni_host,
+                            uint16_t port, int timeout_sec);
+int tls_write(tls_conn_t *c, const void *data, size_t len);
+int tls_read(tls_conn_t *c, void *buf, size_t len);
+int tls_read_until(tls_conn_t *c, buf_t *buf, const char *marker, size_t max_len);
+void tls_close(tls_conn_t *c);
+
+/* tls_read semantics (CRITICAL — see RESEARCH.md §3):
+ *   >0 : bytes read
+ *    0 : SSL_ERROR_WANT_READ / WANT_WRITE
+ *   -1 : EOF or fatal SSL error (incl. SSL_ERROR_ZERO_RETURN)
+ * A wrong mapping causes a 400% CPU busy loop. */
+int tls_read_full(tls_conn_t *c, void *buf, size_t len, int timeout_sec);
+
+int http_request(tls_conn_t *c, const char *method, const char *path, const char *host,
+                 const char *content_type, const void *body, size_t body_len,
+                 const char *user_agent, http_resp_t *resp);
+void http_resp_free(http_resp_t *resp);
+
+/* WebSocket framing. Opcodes 0x1 text, 0x2 binary, 0x8 close, 0x9 ping, 0xA pong.
+ * Returns: 1 frame, 0 fragment/fin0, -2 idle timeout, -1 desync/fatal. */
+int ws_send_frame(tls_conn_t *c, int opcode, const void *data, size_t len);
+int ws_recv_frame(tls_conn_t *c, int *opcode, buf_t *payload, int timeout_sec);
+int ws_handshake(tls_conn_t *c, const char *host, const char *path,
+                 const char *origin, const char *subprotocol);
+
+/* ===== JSON (manual recursive parser) ===== */
+typedef enum { JSON_NULL = 0, JSON_BOOL = 1, JSON_NUM = 2, JSON_STR = 3,
+               JSON_ARR = 4, JSON_OBJ = 5 } json_type_t;
+
+/* Aliases kept for the ported parser body (JSON_STRING/JSON_NUMBER/...). */
+#define JSON_STRING JSON_STR
+#define JSON_NUMBER JSON_NUM
+#define JSON_ARRAY  JSON_ARR
+#define JSON_OBJECT JSON_OBJ
+
+typedef struct json_value {
+    json_type_t type;
+    union {
+        int bool_val;
+        double num_val;
+        char *str_val;
+        struct {
+            struct json_value **items;
+            size_t count;
+            size_t capacity;
+        } array;
+        struct {
+            char **keys;
+            struct json_value **values;
+            size_t count;
+            size_t capacity;
+        } object;
+    } u;
+} json_value_t;
+json_value_t *json_parse(const char *str);
+void json_free(json_value_t *v);
+const char *json_get_string(json_value_t *obj, const char *key);
+int json_get_int(json_value_t *obj, const char *key);
+/* Must read JSON_BOOL natively — delegating to json_get_string misses true/false. */
+int json_get_bool(json_value_t *obj, const char *key);
+json_value_t *json_get_object(json_value_t *obj, const char *key);
+json_value_t *json_get_array(json_value_t *obj, const char *key);
+size_t json_array_size(json_value_t *arr);
+json_value_t *json_array_get(json_value_t *arr, size_t idx);
+
+/* ===== Proxy transport ===== */
+int socks5_handshake(int sock, const char *host, uint16_t port, int timeout_sec);
+int http_connect_handshake(int sock, const char *host, uint16_t port, int timeout_sec);
+
+/* ===== Country policy ===== */
+void proxy_set_only_country(const char *cc);   /* allow-list, e.g. "US" */
+int  proxy_only_country_active(void);
+int  proxy_country_blocked(const char *cc);    /* EarnApp suspended/restricted regions */
+
+/* ===== Proxy pool ===== */
+int  proxy_pool_add(proxy_pool_t *pool, proxy_type_t type, const char *host, uint16_t port);
+int  proxy_pool_load(const char *path, proxy_pool_t *pool);
+int  proxy_pool_save(const char *path, const proxy_pool_t *pool);
+void proxy_pool_free(proxy_pool_t *pool);
+void proxy_pool_ban(proxy_pool_t *pool, const char *host, uint16_t port);
+int  proxy_pool_is_banned(const char *host, uint16_t port);
+int  proxy_pool_fetch_sources(proxy_pool_t *pool);
+int  proxy_pool_fetch_api_sources(proxy_pool_t *pool);
+int  proxy_pool_test_all(proxy_pool_t *pool, int workers, int timeout_sec, int sample);
+int  proxy_pool_filter_countries(proxy_pool_t *pool);
+int  proxy_pool_rank_and_save(proxy_pool_t *pool, int keep_max);
+
+/* ===== Device status (NEW — the earning gate) =====
+ * idle_metrics from sdk_config decide whether the server dispatches jobs.
+ * status_get must answer with a *favourable* report; status_send is the
+ * periodic heartbeat the job-matching layer listens for. */
+typedef struct {
+    int idle;                /* 1 = eligible to relay */
+    int screen_on;
+    int on_call;
+    int wifi_connected;
+    int mobile_connected;
+    int roaming;
+    double battery_level;    /* 0..1 */
+    int using_battery;
+    double cpu_usage;        /* percent */
+    double mem_usage;        /* percent */
+    double raw_bw;           /* measured bytes/sec */
+    double bw;               /* reported bandwidth */
+    int ipv6_supported;
+    int vpn_profile_enabled; /* always 0 */
+    long num_streams;
+} device_status_t;
+
+/* Fill from live system state (cpu/mem/bw) or from idle_metrics-safe defaults. */
+void status_sample(device_status_t *st);
+/* JSON body for status_get reply (ipc_result). Caller frees. */
+int status_build_get_reply(const device_status_t *st, char *out, size_t outlen);
+/* JSON body for status_send heartbeat (ipc_post). Caller frees. */
+int status_build_send_body(const device_status_t *st, const char *cid,
+                           char *out, size_t outlen);
+
+/* ===== Config (unauthenticated SDK endpoints) ===== */
+typedef struct {
+    long monitor_heartbeat_interval;  /* ms */
+    long activity_interval_ms;
+    int slaves_limit;
+    int active_limit;
+    int max_cpu_usage;
+    int max_mem_usage;
+    double min_battery;
+    int idle_timeout;
+    int not_idle_timeout;
+    int loaded;
+} sdk_config_t;
+
+int config_fetch(sdk_config_t *cfg, const char *appid, const char *ver);
+/* util.decode_base64_shift + base64 → plaintext. Returns malloc'd string or NULL. */
+char *config_decode_cloud(const char *b64);
+int config_fetch_cloud(char **json_out, size_t *len_out);
+
+/* ===== Registration / control plane ===== */
+int register_node_attempts(const char *uuid, proxy_type_t ptype, const char *phost,
+                           uint16_t pport, char *url_out, size_t url_len,
+                           int max_attempts);
+int registration_daemon(int target_nodes, int max_workers);
+int registration_parallel(int target_nodes, int workers);
+int register_node(const char *uuid, proxy_type_t ptype, const char *phost, uint16_t pport,
+                  char *url_out, size_t url_len);
+char *generate_uuid(void);
+int file_read_all(const char *path, char **out, size_t *len);
+int file_append_line(const char *path, const char *line);
+int is_ip_blocked(const char *uuid, const char *ver, const char *arch,
+                  proxy_type_t ptype, const char *phost, uint16_t pport);
+int get_bw_stats(const char *uuid, proxy_type_t ptype, const char *phost, uint16_t pport,
+                 char *out, size_t outlen);
+/* /is_linked: 1 = node attached to an EarnApp account, 0 = not linked yet,
+ * -1 = check failed. user_out (optional) receives the linked account email. */
+int node_is_linked(const char *uuid, char *user_out, size_t user_len);
+
+/* ===== Node registry ===== */
+typedef struct {
+    char uuid[EAPP_MAX_UUID];
+    time_t registered;
+    int active;
+    char proxy_line[EAPP_MAX_PROXY_LINE];
+} node_t;
+typedef struct {
+    node_t *nodes;
+    size_t count;
+    size_t capacity;
+} node_registry_t;
+int  registry_load(const char *path, node_registry_t *reg);
+int  registry_save(const char *path, const node_registry_t *reg);
+void registry_free(node_registry_t *reg);
+int  registry_add(node_registry_t *reg, const char *uuid);
+
+/* ===== Tunnel job lifecycle (NEW) ===== */
+/* tun_report / tun_ack / tun_fin are how the SDK reports a relay job's lifecycle. */
+int tunnel_report(device_status_t *st, const char *cid, int nstreams,
+                  double bytes_in, double bytes_out);
+int tunnel_fin(const char *cid, int vfd, int ok);
+
+/* ===== Worker: one EarnApp peer node ===== */
+typedef struct worker {
+    char uuid[EAPP_MAX_UUID];
+    pthread_t thread;
+
+    /* route (proxy or direct) */
+    int direct;
+    proxy_type_t proxy_type;
+    char proxy_host[EAPP_MAX_HOSTNAME];
+    char proxy_ip[64];        /* resolved proxy IP, for exit-IP verification */
+    uint16_t proxy_port;
+    size_t proxy_idx;         /* position in the alive list */
+    size_t proxy_pool_idx;    /* index into the pool */
+
+    volatile int live_workers;
+
+    volatile int connecting;
+    volatile int running;
+    volatile int conn_fd;
+    volatile uint64_t last_activity_ms;
+    pthread_mutex_t conn_lock;
+
+    int connect_fails;
+    int tunnel_fails;
+
+    char cid[EAPP_MAX_CID];
+    volatile int tunnels;
+
+    tls_ctx_t *tls_ctx;
+    tls_conn_t *ws_conn;
+} worker_t;
+
+/* Give this worker its own alive exit from the pool. Returns 0 on success,
+ * -1 when no usable exit is left. Implemented in worker.c. */
+int proxy_assign_worker(worker_t *w);
+void tunnel_start(worker_t *w, const char *host, int port, const char *sni);
+
+/* Tunnel failover policy, owned entirely by worker.c:
+ * called by tunnel.c after repeated agent-tunnel failures. Returns 1 when the
+ * worker's exit was rotated, 0 when it was kept (no alternative candidate). */
+int proxy_rotate_for_tunnel(worker_t *w);
+
+/* Set when the daemon should stop (signal or service stop). */
+int daemon_shutting_down(void);
+void workers_request_shutdown(void);
+
+/* Daemon entry point: spawns one worker per active node plus supervisor and
+ * maintainer threads, then blocks until shutdown. */
+int workers_run(node_registry_t *reg, proxy_pool_t *pool, int direct);
+
+#endif /* EAPP_H */
