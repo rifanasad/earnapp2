@@ -10,6 +10,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdatomic.h>
 #include <time.h>
 #include <pthread.h>
 #include <sys/stat.h>
@@ -357,12 +358,6 @@ int  registry_save(const char *path, const node_registry_t *reg);
 void registry_free(node_registry_t *reg);
 int  registry_add(node_registry_t *reg, const char *uuid);
 
-/* ===== Tunnel job lifecycle (NEW) ===== */
-/* tun_report / tun_ack / tun_fin are how the SDK reports a relay job's lifecycle. */
-int tunnel_report(device_status_t *st, const char *cid, int nstreams,
-                  double bytes_in, double bytes_out);
-int tunnel_fin(const char *cid, int vfd, int ok);
-
 /* ===== Worker: one EarnApp peer node ===== */
 typedef struct worker {
     char uuid[EAPP_MAX_UUID];
@@ -382,14 +377,15 @@ typedef struct worker {
     volatile int connecting;
     volatile int running;
     volatile int conn_fd;
-    volatile uint64_t last_activity_ms;
+    uint64_t last_activity_ms;   /* accessed with __atomic builtins */
     pthread_mutex_t conn_lock;
 
     int connect_fails;
-    int tunnel_fails;
+    atomic_int tunnel_fails;   /* consecutive agent-tunnel connect failures */
 
     char cid[EAPP_MAX_CID];
-    volatile int tunnels;
+    atomic_int tunnels;        /* active agent-tunnel sessions */
+    atomic_int active_streams; /* live data-plane streams for status reports */
 
     tls_ctx_t *tls_ctx;
     tls_conn_t *ws_conn;
@@ -399,6 +395,8 @@ typedef struct worker {
  * -1 when no usable exit is left. Implemented in worker.c. */
 int proxy_assign_worker(worker_t *w);
 void tunnel_start(worker_t *w, const char *host, int port, const char *sni);
+/* Test hook: allow loopback relay targets (production blocks them). */
+void tunnel_set_allow_loopback(int allow);
 
 /* Tunnel failover policy, owned entirely by worker.c:
  * called by tunnel.c after repeated agent-tunnel failures. Returns 1 when the
