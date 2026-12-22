@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <time.h>
 #include <pthread.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/select.h>
@@ -23,298 +24,712 @@
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 
-/* ===== TLS/SSL ===== */
+/* ===== Low-level socket helpers ===== */
+
+/* Wait for events on fd up to timeout_ms. Returns 1 ready, 0 timeout, -1 error
+ * (EINTR is handled internally by recomputing the remaining time). */
+static int wait_fd(int fd, short events, int timeout_ms) {
+    if (fd < 0) return -1;
+    uint64_t deadline = time_ms() + (timeout_ms > 0 ? (uint64_t)timeout_ms : 0);
+    for (;;) {
+        int remain = -1;
+        if (timeout_ms > 0) {
+            uint64_t now = time_ms();
+            if (now >= deadline) return 0;
+            remain = (int)(deadline - now);
+        }
+        struct pollfd pfd = { .fd = fd, .events = events };
+        int pr = poll(&pfd, 1, remain);
+        if (pr > 0) {
+            if (pfd.revents & (events | POLLHUP | POLLERR)) return 1;
+            return 0;
+        }
+        if (pr == 0) return 0;
+        if (errno == EINTR) continue;
+        return -1;
+    }
+}
+
+/* ===== TLS Context ===== */
 
 tls_ctx_t *tls_ctx_create(int verify_hostname, int pin_certs) {
     tls_ctx_t *tctx = calloc(1, sizeof(tls_ctx_t));
     if (!tctx) return NULL;
-    
+
     tctx->ctx = SSL_CTX_new(TLS_client_method());
     if (!tctx->ctx) {
         free(tctx);
         return NULL;
     }
-    
+
     tctx->verify_hostname = verify_hostname;
+    tctx->pin_certs = pin_certs;
     if (!verify_hostname) {
         SSL_CTX_set_verify(tctx->ctx, SSL_VERIFY_NONE, NULL);
     } else {
         SSL_CTX_set_verify(tctx->ctx, SSL_VERIFY_PEER, NULL);
-        SSL_CTX_set_default_verify_paths(tctx->ctx);
+        if (SSL_CTX_set_default_verify_paths(tctx->ctx) != 1)
+            log_warn("TLS: SSL_CTX_set_default_verify_paths failed");
     }
-    
-    SSL_CTX_set_options(tctx->ctx, SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3 | SSL_OP_NO_TLSv1 | SSL_OP_NO_TLSv1_1);
+
+    /* TLS 1.2+ only; OpenSSL rejects SSLv3/TLS1.0/1.1 handshakes. */
+    SSL_CTX_set_min_proto_version(tctx->ctx, TLS1_2_VERSION);
+#ifdef SSL_OP_NO_COMPRESSION
+    SSL_CTX_set_options(tctx->ctx, SSL_OP_NO_COMPRESSION);
+#endif
     return tctx;
 }
 
 void tls_ctx_free(tls_ctx_t *ctx) {
     if (ctx) {
-        SSL_CTX_free(ctx->ctx);
+        if (ctx->ctx) SSL_CTX_free(ctx->ctx);
         free(ctx);
     }
 }
 
-static int tcp_connect(const char *host, uint16_t port, int timeout_sec) {
+/* ===== TCP connect with multi-address fallback ===== */
+
+int tcp_connect_host(const char *host, uint16_t port, int timeout_sec) {
+    if (!host || !host[0] || port == 0) return -1;
+    if (timeout_sec <= 0) timeout_sec = 8;
+
     struct addrinfo hints = {0}, *res = NULL;
-    hints.ai_family = AF_INET;
+    hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
-    
+
     char port_str[16];
-    snprintf(port_str, sizeof(port_str), "%d", port);
-    
-    if (getaddrinfo(host, port_str, &hints, &res) != 0) return -1;
-    
-    int sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if (sock < 0) { freeaddrinfo(res); return -1; }
-    
-    /* Set non-blocking for timeout */
-    int flags = fcntl(sock, F_GETFL, 0);
-    fcntl(sock, F_SETFL, flags | O_NONBLOCK);
-    
-    int ret = connect(sock, res->ai_addr, res->ai_addrlen);
+    snprintf(port_str, sizeof(port_str), "%u", port);
+    if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) return -1;
+
+    uint64_t deadline = time_ms() + (uint64_t)timeout_sec * 1000ULL;
+    int last_errno = 0;
+    int sock = -1;
+
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        uint64_t now = time_ms();
+        if (now >= deadline) break;
+        int remain_ms = (int)(deadline - now);
+
+        int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) { last_errno = errno; continue; }
+
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+            last_errno = errno;
+            close(fd);
+            continue;
+        }
+
+        int ret = connect(fd, ai->ai_addr, ai->ai_addrlen);
+        if (ret < 0 && errno != EINPROGRESS) {
+            last_errno = errno;
+            close(fd);
+            continue;
+        }
+        if (ret != 0) {
+            int pr = wait_fd(fd, POLLOUT, remain_ms);
+            if (pr <= 0) {
+                last_errno = pr == 0 ? ETIMEDOUT : errno;
+                close(fd);
+                continue;
+            }
+            int so_error = 0;
+            socklen_t slen = sizeof(so_error);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_error, &slen) != 0 ||
+                so_error != 0) {
+                last_errno = so_error ? so_error : errno;
+                close(fd);
+                continue;
+            }
+        }
+        if (fcntl(fd, F_SETFL, flags) < 0) {
+            last_errno = errno;
+            close(fd);
+            continue;
+        }
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        sock = fd;
+        break;
+    }
+
     freeaddrinfo(res);
-    
-    if (ret < 0 && errno != EINPROGRESS) {
-        close(sock);
-        return -1;
-    }
-    
-    if (ret == 0) {
-        fcntl(sock, F_SETFL, flags);
-        return sock;
-    }
-    
-    /* Wait for connection */
-    struct timeval tv = {timeout_sec, 0};
-    fd_set wfds;
-    FD_ZERO(&wfds);
-    FD_SET(sock, &wfds);
-    
-    ret = select(sock + 1, NULL, &wfds, NULL, &tv);
-    fcntl(sock, F_SETFL, flags);
-    
-    if (ret <= 0) {
-        close(sock);
-        return -1;
-    }
-    
-    int so_error = 0;
-    socklen_t len = sizeof(so_error);
-    getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_error, &len);
-    if (so_error != 0) {
-        close(sock);
-        return -1;
-    }
-    
-    /* Disable Nagle */
-    int one = 1;
-    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    
+    if (sock < 0) errno = last_errno;
     return sock;
+}
+
+/* ===== TLS session on an existing socket ===== */
+
+tls_conn_t *tls_attach_socket(tls_ctx_t *ctx, int sock, const char *sni_host,
+                              int timeout_sec) {
+    if (!ctx || !ctx->ctx || sock < 0) {
+        if (sock >= 0) close(sock);
+        return NULL;
+    }
+    if (timeout_sec <= 0) timeout_sec = 10;
+
+    tls_conn_t *conn = calloc(1, sizeof(tls_conn_t));
+    if (!conn) { close(sock); return NULL; }
+    conn->sock = sock;
+    conn->ssl = SSL_new(ctx->ctx);
+    if (!conn->ssl) {
+        close(sock);
+        free(conn);
+        return NULL;
+    }
+
+    SSL_set_fd(conn->ssl, sock);
+    /* SNI is ALWAYS sent when a hostname exists: verify_hostname only controls
+     * validation, never whether the hostname is advertised. Skipping SNI
+     * breaks SNI-routed fronts (Cloudflare, AWS ALB). */
+    if (sni_host && sni_host[0]) {
+        SSL_set_tlsext_host_name(conn->ssl, sni_host);
+        if (ctx->verify_hostname) {
+            X509_VERIFY_PARAM *param = SSL_get0_param(conn->ssl);
+            X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+            struct in_addr a4;
+            struct in6_addr a6;
+            int is_ip = (inet_pton(AF_INET, sni_host, &a4) == 1 ||
+                         inet_pton(AF_INET6, sni_host, &a6) == 1);
+            int vok = is_ip ? X509_VERIFY_PARAM_set1_ip_asc(param, sni_host)
+                            : X509_VERIFY_PARAM_set1_host(param, sni_host, 0);
+            if (!vok) {
+                log_warn("TLS: cannot set expected hostname %s", sni_host);
+                SSL_free(conn->ssl);
+                close(sock);
+                free(conn);
+                return NULL;
+            }
+        }
+    }
+
+    int flags = fcntl(sock, F_GETFL, 0);
+    if (flags < 0 || fcntl(sock, F_SETFL, flags | O_NONBLOCK) < 0) {
+        SSL_free(conn->ssl);
+        close(sock);
+        free(conn);
+        return NULL;
+    }
+
+    uint64_t deadline = time_ms() + (uint64_t)timeout_sec * 1000ULL;
+    for (;;) {
+        int ret = SSL_connect(conn->ssl);
+        if (ret == 1) break;
+        int err = SSL_get_error(conn->ssl, ret);
+        short events = 0;
+        if (err == SSL_ERROR_WANT_READ) events = POLLIN;
+        else if (err == SSL_ERROR_WANT_WRITE) events = POLLOUT;
+        else if (err == SSL_ERROR_SYSCALL && errno == EINTR) continue;
+        else {
+            unsigned long e = ERR_get_error();
+            log_debug("SSL_connect failed: ssl_err=%d errno=%d verify=%ld",
+                      err, errno, SSL_get_verify_result(conn->ssl));
+            if (e) ERR_clear_error();
+            break;
+        }
+        uint64_t now = time_ms();
+        if (now >= deadline) break;
+        int pr = wait_fd(sock, events, (int)(deadline - now));
+        if (pr > 0) continue;
+        if (pr < 0 && errno == EINTR) continue;
+        break;
+    }
+
+    if (!SSL_is_init_finished(conn->ssl)) {
+        SSL_free(conn->ssl);
+        close(sock);
+        free(conn);
+        return NULL;
+    }
+    return conn;
+}
+
+tls_conn_t *tls_connect_sni(tls_ctx_t *ctx, const char *connect_host, const char *sni_host,
+                            uint16_t port, int timeout_sec) {
+    int sock = tcp_connect_host(connect_host, port, timeout_sec);
+    if (sock < 0) return NULL;
+    return tls_attach_socket(ctx, sock, (sni_host && sni_host[0]) ? sni_host : connect_host,
+                             timeout_sec);
 }
 
 tls_conn_t *tls_connect(tls_ctx_t *ctx, const char *host, uint16_t port, int timeout_sec) {
     return tls_connect_sni(ctx, host, host, port, timeout_sec);
 }
 
-tls_conn_t *tls_connect_sni(tls_ctx_t *ctx, const char *connect_host, const char *sni_host,
-                            uint16_t port, int timeout_sec) {
-    int sock = tcp_connect(connect_host, port, timeout_sec);
-    if (sock < 0) return NULL;
-
-    tls_conn_t *conn = calloc(1, sizeof(tls_conn_t));
-    if (!conn) { close(sock); return NULL; }
-
-    conn->sock = sock;
-    conn->ssl = SSL_new(ctx->ctx);
-    if (!conn->ssl) { close(sock); free(conn); return NULL; }
-
-    SSL_set_fd(conn->ssl, sock);
-    /* SNI is ALWAYS set: verify_hostname only controls cert validation, never
-     * whether the hostname is sent. Skipping SNI breaks handshakes against
-     * SNI-routed fronts (Cloudflare, AWS ALB) — every handshake is then
-     * rejected before any HTTP request runs. */
-    if (sni_host && sni_host[0])
-        SSL_set_tlsext_host_name(conn->ssl, sni_host);
-
-    struct timeval tv = {timeout_sec, 0};
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    int ret = SSL_connect(conn->ssl);
-    if (ret != 1) {
-        int err = SSL_get_error(conn->ssl, ret);
-        log_debug("SSL_connect failed: %d", err);
-        tls_close(conn);
-        return NULL;
-    }
-
-    return conn;
-}
-
 int tls_write(tls_conn_t *conn, const void *data, size_t len) {
-    int written = 0;
-    while (written < (int)len) {
-        int ret = SSL_write(conn->ssl, (const char*)data + written, len - written);
-        if (ret <= 0) {
-            int err = SSL_get_error(conn->ssl, ret);
-            if (err == SSL_ERROR_WANT_WRITE || err == SSL_ERROR_WANT_READ) continue;
+    if (!conn || !conn->ssl || (!data && len)) return -1;
+    size_t written = 0;
+    while (written < len) {
+        size_t chunk = len - written;
+        if (chunk > (size_t)INT32_MAX) chunk = (size_t)INT32_MAX;
+        int ret = SSL_write(conn->ssl, (const char *)data + written, (int)chunk);
+        if (ret > 0) {
+            written += (size_t)ret;
+            continue;
+        }
+        int err = SSL_get_error(conn->ssl, ret);
+        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+            short ev = (err == SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT;
+            if (SSL_pending(conn->ssl) > 0 && ev == POLLIN) continue;
+            int pr = wait_fd(conn->sock, ev, 5000);
+            if (pr > 0) continue;
+            if (pr < 0 && errno == EINTR) continue;
             return -1;
         }
-        written += ret;
+        if (err == SSL_ERROR_SYSCALL && errno == EINTR) continue;
+        return -1;
     }
-    return written;
+    return (int)written;
 }
 
 int tls_read(tls_conn_t *conn, void *buf, size_t len) {
-    int ret = SSL_read(conn->ssl, buf, len);
-    if (ret <= 0) {
-        int err = SSL_get_error(conn->ssl, ret);
-        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) return 0;
-        /* SSL_ERROR_ZERO_RETURN = clean close_notify; SSL_ERROR_SYSCALL with
-         * ret==0 = peer closed without close_notify (EOF). Both are fatal. */
-        return -1;
-    }
-    return ret;
-}
-
-int tls_read_until(tls_conn_t *conn, buf_t *buf, const char *marker, size_t max_len) {
-    size_t marker_len = strlen(marker);
-    char tmp[1024];
-    
-    while (buf->len < max_len) {
-        int ret = tls_read(conn, tmp, sizeof(tmp));
-        if (ret <= 0) {
-            if (ret == 0) continue;
-            return -1;
-        }
-        if (buf_append(buf, tmp, ret) != 0) return -1;
-        
-        if (buf->len >= marker_len) {
-            char *found = memmem(buf->data, buf->len, marker, marker_len);
-            if (found) return (int)(found - (char*)buf->data + marker_len);
-        }
-    }
+    if (!conn || !conn->ssl || !buf || len == 0) return -1;
+    if (len > (size_t)INT32_MAX) len = (size_t)INT32_MAX;
+    int ret = SSL_read(conn->ssl, buf, (int)len);
+    if (ret > 0) return ret;
+    int err = SSL_get_error(conn->ssl, ret);
+    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) return 0;
+    if (err == SSL_ERROR_SYSCALL &&
+        (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+        return 0;  /* nonblocking socket: retryable */
+    /* SSL_ERROR_ZERO_RETURN = clean close_notify; SSL_ERROR_SYSCALL with
+     * ret==0 = peer closed without close_notify (EOF). Both are fatal. */
     return -1;
 }
 
-void tls_close(tls_conn_t *conn) {
-    if (conn) {
-        if (conn->ssl) {
-            SSL_shutdown(conn->ssl);
-            SSL_free(conn->ssl);
+int tls_read_until(tls_conn_t *conn, buf_t *buf, const char *marker, size_t max_len) {
+    if (!conn || !buf || !marker || !marker[0] || max_len == 0) return -1;
+    size_t marker_len = strlen(marker);
+    char tmp[1024];
+    uint64_t deadline = time_ms() + 15000ULL;
+
+    for (;;) {
+        if (buf->len >= marker_len) {
+            char *found = memmem(buf->data, buf->len, marker, marker_len);
+            if (found) {
+                size_t off = (size_t)(found - buf->data) + marker_len;
+                return off <= max_len ? (int)off : -1;
+            }
         }
-        if (conn->sock >= 0) close(conn->sock);
-        buf_free(&conn->ws_pending);
-        free(conn);
+        if (buf->len >= max_len) return -1;
+
+        int ret = tls_read(conn, tmp, sizeof(tmp));
+        if (ret > 0) {
+            if (buf_append(buf, tmp, (size_t)ret) != 0) return -1;
+            continue;
+        }
+        if (ret < 0) return -1;
+
+        /* ret == 0: WANT_READ. Wait for readability or deadline. */
+        if (SSL_pending(conn->ssl) <= 0) {
+            uint64_t now = time_ms();
+            if (now >= deadline) return -1;
+            int pr = wait_fd(conn->sock, POLLIN, (int)(deadline - now));
+            if (pr == 0) return -1;
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                return -1;
+            }
+        }
     }
 }
 
-/* ===== HTTP Client ===== */
+void tls_close(tls_conn_t *conn) {
+    if (!conn) return;
+    if (conn->ssl) {
+        SSL_shutdown(conn->ssl);
+        SSL_free(conn->ssl);
+    }
+    if (conn->sock >= 0) close(conn->sock);
+    conn->sock = -1;
+    buf_free(&conn->ws_pending);
+    free(conn);
+}
+
+/* ===== HTTP/1.1 client ===== */
+
+#define HTTP_MAX_RESPONSE   (16u * 1024u * 1024u)
+#define HTTP_READ_TIMEOUT_S 30
+
+/* Inspect raw response headers for framing. Sets *chunked and optionally the
+ * Content-Length value. */
+static void http_headers_framing(const char *headers, size_t len,
+                                 int *chunked, int *has_cl, size_t *cl) {
+    *chunked = 0;
+    *has_cl = 0;
+    *cl = 0;
+    if (!headers || len == 0) return;
+    const char *p = headers;
+    const char *end = headers + len;
+    const char *nl = memchr(p, '\n', (size_t)(end - p));
+    if (!nl) return;
+    p = nl + 1;
+    while (p < end) {
+        nl = memchr(p, '\n', (size_t)(end - p));
+        size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        while (ll > 0 && (p[ll - 1] == '\r' || p[ll - 1] == '\n')) ll--;
+        if (ll == 0) break;
+        if (ll >= 18 && strncasecmp(p, "Transfer-Encoding:", 18) == 0) {
+            const char *v = p + 18;
+            const char *ve = p + ll;
+            while (v < ve && (*v == ' ' || *v == '\t')) v++;
+            for (const char *q = v; q + 7 <= ve; q++) {
+                if (strncasecmp(q, "chunked", 7) == 0) { *chunked = 1; break; }
+            }
+        } else if (ll >= 15 && strncasecmp(p, "Content-Length:", 15) == 0) {
+            const char *v = p + 15;
+            const char *ve = p + ll;
+            while (v < ve && (*v == ' ' || *v == '\t')) v++;
+            if (v < ve && *v >= '0' && *v <= '9') {
+                size_t val = 0;
+                int ok = 1;
+                while (v < ve && *v >= '0' && *v <= '9') {
+                    if (val > (HTTP_MAX_RESPONSE - (size_t)(*v - '0')) / 10) { ok = 0; break; }
+                    val = val * 10 + (size_t)(*v - '0');
+                    v++;
+                }
+                while (v < ve && (*v == ' ' || *v == '\t' || *v == '\r')) v++;
+                if (ok && v == ve) { *has_cl = 1; *cl = val; }
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+}
+
+/* State of a chunked body: 1 complete, 0 incomplete, -1 malformed. */
+static int http_chunked_state(const char *src, size_t len) {
+    size_t pos = 0;
+    for (;;) {
+        size_t line_end = pos;
+        while (line_end + 1 < len && !(src[line_end] == '\r' && src[line_end + 1] == '\n'))
+            line_end++;
+        if (line_end + 1 >= len) return 0;
+        size_t line_len = line_end - pos;
+        size_t n = 0, digits = 0;
+        while (digits < line_len) {
+            char c = src[pos + digits];
+            if (c == ';' || c == ' ' || c == '\t') break;
+            int v;
+            if (c >= '0' && c <= '9') v = c - '0';
+            else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+            else return -1;
+            if (n > HTTP_MAX_RESPONSE / 16) return -1;
+            n = n * 16 + (size_t)v;
+            if (n > HTTP_MAX_RESPONSE) return -1;
+            digits++;
+        }
+        if (!digits) return -1;
+        pos = line_end + 2;
+        if (n == 0) {
+            /* Trailer section ends with an empty CRLF line. */
+            for (;;) {
+                size_t tl = pos;
+                while (tl + 1 < len && !(src[tl] == '\r' && src[tl + 1] == '\n')) tl++;
+                if (tl + 1 >= len) return 0;
+                size_t tlen = tl - pos;
+                pos = tl + 2;
+                if (tlen == 0) return 1;
+            }
+        }
+        if (n > len - pos) return 0;
+        pos += n;
+        if (pos + 1 >= len) return 0;
+        if (src[pos] != '\r' || src[pos + 1] != '\n') return -1;
+        pos += 2;
+    }
+}
+
+/* Decode a chunked body into out. Returns 0 on success, -1 on malformed. */
+static int http_decode_chunked(const char *src, size_t len, buf_t *out) {
+    size_t pos = 0;
+    for (;;) {
+        size_t line_end = pos;
+        while (line_end + 1 < len && !(src[line_end] == '\r' && src[line_end + 1] == '\n'))
+            line_end++;
+        if (line_end + 1 >= len) return -1;
+        size_t line_len = line_end - pos;
+        /* Parse hex chunk size, ignore optional ;extensions */
+        size_t n = 0;
+        size_t i = 0;
+        while (i < line_len) {
+            char c = src[pos + i];
+            if (c == ';' || c == ' ' || c == '\t') break;
+            int v;
+            if (c >= '0' && c <= '9') v = c - '0';
+            else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+            else return -1;
+            if (n > HTTP_MAX_RESPONSE / 16) return -1;
+            n = n * 16 + (size_t)v;
+            if (n > HTTP_MAX_RESPONSE) return -1;
+            i++;
+        }
+        if (i == 0) return -1;
+        size_t chunk = n;
+        pos = line_end + 2;
+        if (chunk == 0) return 0; /* trailers ignored */
+        if (chunk > len - pos) return -1;
+        if (buf_append(out, src + pos, chunk) != 0) return -1;
+        pos += chunk;
+        if (pos + 2 > len || src[pos] != '\r' || src[pos + 1] != '\n') return -1;
+        pos += 2;
+    }
+}
+
 int http_request(tls_conn_t *conn, const char *method, const char *path,
                  const char *host, const char *content_type,
                  const void *body, size_t body_len,
                  const char *user_agent, http_resp_t *resp) {
-    /* Zeroing every entry point: the caller may reuse the struct and a stale
-     * pointer left behind would be freed twice (or leak). */
-    http_resp_free(resp);
+    if (!conn || !method || !path || !host || !resp) return -1;
+    /* Initialize from scratch. Callers must not pass a live response struct;
+     * all call sites pass a fresh stack struct, and this avoids UB when the
+     * caller did not zero it. */
     memset(resp, 0, sizeof(*resp));
-
-    /* Initialize response early so http_resp_free() is safe on any error path */
-    resp->status_code = 0;
     if (buf_init(&resp->headers, 128) != 0) return -1;
     if (buf_init(&resp->body, 128) != 0) { buf_free(&resp->headers); return -1; }
-    
+
     buf_t req;
     if (buf_init(&req, 1024) != 0) { http_resp_free(resp); return -1; }
-    
-    buf_append_str(&req, method);
-    buf_append_str(&req, " ");
-    buf_append_str(&req, path);
-    buf_append_str(&req, " HTTP/1.1\r\n");
-    buf_append_str(&req, "Host: ");
-    buf_append_str(&req, host);
-    buf_append_str(&req, "\r\n");
-    buf_append_str(&req, "User-Agent: ");
-    buf_append_str(&req, user_agent ? user_agent : EAPP_UA);
-    buf_append_str(&req, "\r\n");
-    buf_append_str(&req, "Connection: close\r\n");
-    
-    if (content_type && body_len > 0) {
-        buf_append_str(&req, "Content-Type: ");
-        buf_append_str(&req, content_type);
-        buf_append_str(&req, "\r\n");
-        char cl[64];
+
+    int ok = 0;
+    char cl[64];
+    if (buf_append_str(&req, method) != 0 ||
+        buf_append_str(&req, " ") != 0 ||
+        buf_append_str(&req, path) != 0 ||
+        buf_append_str(&req, " HTTP/1.1\r\nHost: ") != 0 ||
+        buf_append_str(&req, host) != 0 ||
+        buf_append_str(&req, "\r\nUser-Agent: ") != 0 ||
+        buf_append_str(&req, user_agent ? user_agent : EAPP_UA) != 0 ||
+        buf_append_str(&req, "\r\nConnection: close\r\n") != 0) {
+        ok = -1;
+    }
+    if (ok == 0 && content_type && body_len > 0) {
         snprintf(cl, sizeof(cl), "Content-Length: %zu\r\n", body_len);
-        buf_append_str(&req, cl);
+        if (buf_append_str(&req, "Content-Type: ") != 0 ||
+            buf_append_str(&req, content_type) != 0 ||
+            buf_append_str(&req, "\r\n") != 0 ||
+            buf_append_str(&req, cl) != 0)
+            ok = -1;
     }
-    
-    buf_append_str(&req, "\r\n");
-    if (body && body_len > 0) {
-        buf_append(&req, body, body_len);
-    }
-    
-    if (tls_write(conn, req.data, req.len) != (int)req.len) {
+    if (ok == 0 && buf_append_str(&req, "\r\n") != 0) ok = -1;
+    if (ok == 0 && body && body_len > 0 && buf_append(&req, body, body_len) != 0) ok = -1;
+    if (ok != 0 || tls_write(conn, req.data, req.len) != (int)req.len) {
         buf_free(&req);
         http_resp_free(resp);
         return -1;
     }
     buf_free(&req);
-    
-    /* Read response */
+
+    /* Read the response using its framing (Content-Length, chunked, or
+     * connection close). Legacy close-delimited responses still work, while
+     * servers that ignore Connection: close no longer stall until timeout. */
     buf_t resp_buf;
-    buf_init(&resp_buf, 4096);
-    
+    if (buf_init(&resp_buf, 4096) != 0) { http_resp_free(resp); return -1; }
+
     char buf[4096];
-    int ret;
-    while ((ret = tls_read(conn, buf, sizeof(buf))) > 0) {
-        buf_append(&resp_buf, buf, ret);
+    uint64_t deadline = time_ms() + (uint64_t)HTTP_READ_TIMEOUT_S * 1000ULL;
+    int complete = 0, timed_out = 0, read_err = 0;
+    for (;;) {
+        int ret = tls_read(conn, buf, sizeof(buf));
+        if (ret > 0) {
+            if (resp_buf.len + (size_t)ret > HTTP_MAX_RESPONSE) {
+                read_err = 1;
+                break;
+            }
+            if (buf_append(&resp_buf, buf, (size_t)ret) != 0) {
+                read_err = 1;
+                break;
+            }
+            char *he = memmem(resp_buf.data, resp_buf.len, "\r\n\r\n", 4);
+            if (he) {
+                size_t hlen = (size_t)(he - resp_buf.data) + 4;
+                int chunked = 0, has_cl = 0;
+                size_t cl = 0;
+                http_headers_framing(resp_buf.data, hlen, &chunked, &has_cl, &cl);
+                size_t blen = resp_buf.len - hlen;
+                if (chunked) {
+                    int st = http_chunked_state(resp_buf.data + hlen, blen);
+                    if (st == 1) { complete = 1; break; }
+                    if (st < 0) { read_err = 1; break; }
+                } else if (has_cl) {
+                    if (blen >= cl) { complete = 1; break; }
+                }
+            }
+            continue;
+        }
+        if (ret < 0) break; /* EOF or fatal error: validate framing below */
+        if (SSL_pending(conn->ssl) > 0) continue;
+        uint64_t now = time_ms();
+        if (now >= deadline) { timed_out = 1; break; }
+        int pr = wait_fd(conn->sock, POLLIN, (int)(deadline - now));
+        if (pr == 0) { timed_out = 1; break; }
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
     }
-    
-    if (resp_buf.len == 0) {
+
+    if (read_err || timed_out || resp_buf.len == 0) {
         buf_free(&resp_buf);
         http_resp_free(resp);
         return -1;
     }
-    
-    /* Parse status line */
-    char *status_line = resp_buf.data;
+
     char *header_end = memmem(resp_buf.data, resp_buf.len, "\r\n\r\n", 4);
     if (!header_end) {
         buf_free(&resp_buf);
         http_resp_free(resp);
         return -1;
     }
-    
-    *header_end = '\0';
-    header_end += 4;
-    
-    resp->status_code = 0;
-    sscanf(status_line, "HTTP/1.1 %d", &resp->status_code);
-    
-    /* Grow in place: buf_init here would leak the buffers allocated above. */
-    if (buf_append(&resp->headers, resp_buf.data, header_end - (char*)resp_buf.data) != 0) {
+    size_t header_len = (size_t)(header_end - resp_buf.data) + 4;
+    size_t body_len_resp = resp_buf.len - header_len;
+
+    int resp_chunked = 0, resp_has_cl = 0;
+    size_t resp_cl = 0;
+    http_headers_framing(resp_buf.data, header_len, &resp_chunked, &resp_has_cl, &resp_cl);
+    if (!complete && !resp_chunked && !resp_has_cl && timed_out) {
         buf_free(&resp_buf);
         http_resp_free(resp);
         return -1;
     }
-    
-    if (buf_append(&resp->body, header_end, resp_buf.len - (header_end - (char*)resp_buf.data)) != 0) {
+    if (!resp_chunked && resp_has_cl) {
+        if (body_len_resp < resp_cl) {
+            buf_free(&resp_buf);
+            http_resp_free(resp);
+            return -1;
+        }
+        body_len_resp = resp_cl;
+    }
+
+    /* Parse status line: HTTP/x.y NNN ... */
+    char *line_end = memmem(resp_buf.data, header_len, "\r\n", 2);
+    if (!line_end) { buf_free(&resp_buf); http_resp_free(resp); return -1; }
+    if (strncmp(resp_buf.data, "HTTP/", 5) != 0) {
         buf_free(&resp_buf);
         http_resp_free(resp);
         return -1;
     }
-    
-    /* Ensure null termination for callers that use string functions (strtok, strstr) */
-    if (resp->body.len < resp->body.capacity) resp->body.data[resp->body.len] = '\0';
-    if (resp->headers.len < resp->headers.capacity) resp->headers.data[resp->headers.len] = '\0';
-    
+    char *sp = memchr(resp_buf.data, ' ', (size_t)(line_end - resp_buf.data));
+    if (!sp) { buf_free(&resp_buf); http_resp_free(resp); return -1; }
+    char *endp = NULL;
+    long code = strtol(sp + 1, &endp, 10);
+    if (endp == sp + 1 || code < 100 || code > 599) {
+        buf_free(&resp_buf);
+        http_resp_free(resp);
+        return -1;
+    }
+    resp->status_code = (int)code;
+
+    if (buf_append(&resp->headers, resp_buf.data, header_len) != 0) {
+        buf_free(&resp_buf);
+        http_resp_free(resp);
+        return -1;
+    }
+
+    if (resp_chunked) {
+        if (http_decode_chunked(resp_buf.data + header_len, body_len_resp, &resp->body) != 0) {
+            buf_free(&resp_buf);
+            http_resp_free(resp);
+            return -1;
+        }
+    } else {
+        if (buf_append(&resp->body, resp_buf.data + header_len, body_len_resp) != 0) {
+            buf_free(&resp_buf);
+            http_resp_free(resp);
+            return -1;
+        }
+    }
+
     buf_free(&resp_buf);
     return 0;
 }
 
 void http_resp_free(http_resp_t *resp) {
+    if (!resp) return;
     buf_free(&resp->headers);
     buf_free(&resp->body);
 }
 
+/* ===== Plain HTTP GET (no TLS, for public lookup APIs like ip-api.com) ===== */
+
+int http_get_plain(const char *host, const char *path, char *out, size_t outsz,
+                   int timeout_sec) {
+    if (!host || !path || !out || outsz == 0) return -1;
+    out[0] = '\0';
+    if (timeout_sec <= 0) timeout_sec = 5;
+
+    int sock = tcp_connect_host(host, 80, timeout_sec);
+    if (sock < 0) return -1;
+
+    struct timeval tv = {timeout_sec, 0};
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    buf_t req;
+    if (buf_init(&req, 256) != 0) { close(sock); return -1; }
+    int built = 0;
+    if (buf_append_str(&req, "GET ") == 0 &&
+        buf_append_str(&req, path) == 0 &&
+        buf_append_str(&req, " HTTP/1.1\r\nHost: ") == 0 &&
+        buf_append_str(&req, host) == 0 &&
+        buf_append_str(&req, "\r\nUser-Agent: ") == 0 &&
+        buf_append_str(&req, EAPP_UA) == 0 &&
+        buf_append_str(&req, "\r\nConnection: close\r\n\r\n") == 0)
+        built = 1;
+
+    size_t sent = 0;
+    int hdr_status = -1;
+    buf_t resp;
+    memset(&resp, 0, sizeof(resp));
+    if (built && buf_init(&resp, 1024) == 0) {
+        while (sent < req.len) {
+            ssize_t n = send(sock, req.data + sent, req.len - sent, MSG_NOSIGNAL);
+            if (n > 0) { sent += (size_t)n; continue; }
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
+        if (sent == req.len) {
+            char tmp[2048];
+            uint64_t deadline = time_ms() + (uint64_t)timeout_sec * 1000ULL;
+            for (;;) {
+                if (resp.len > 256 * 1024) break;
+                ssize_t n = recv(sock, tmp, sizeof(tmp), 0);
+                if (n > 0) {
+                    if (buf_append(&resp, tmp, (size_t)n) != 0) break;
+                    continue;
+                }
+                if (n == 0) break;
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    if (time_ms() >= deadline) break;
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    buf_free(&req);
+    close(sock);
+
+    if (resp.len > 0) {
+        char *hdrend = memmem(resp.data, resp.len, "\r\n\r\n", 4);
+        if (hdrend) {
+            char *line_end = memmem(resp.data, (size_t)(hdrend - resp.data), "\r\n", 2);
+            if (line_end && strncmp(resp.data, "HTTP/", 5) == 0) {
+                char *sp = memchr(resp.data, ' ', (size_t)(line_end - resp.data));
+                if (sp) hdr_status = (int)strtol(sp + 1, NULL, 10);
+            }
+            if (hdr_status == 200) {
+                size_t blen = resp.len - (size_t)(hdrend - resp.data) - 4;
+                const char *body = hdrend + 4;
+                if (blen >= outsz) blen = outsz - 1;
+                memcpy(out, body, blen);
+                out[blen] = '\0';
+            }
+        }
+    }
+    buf_free(&resp);
+    return hdr_status == 200 ? 0 : -1;
+}

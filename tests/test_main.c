@@ -1,0 +1,786 @@
+#define _GNU_SOURCE
+#include "eapp.h"
+#include "mock_server.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <errno.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <openssl/sha.h>
+#include <openssl/evp.h>
+
+/* ===== Test bookkeeping ===== */
+
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_pass = 0;
+static int g_fail = 0;
+
+static void report(int ok, const char *file, int line, const char *fmt, va_list ap) {
+    pthread_mutex_lock(&g_mu);
+    if (ok) {
+        g_pass++;
+    } else {
+        g_fail++;
+        fprintf(stderr, "FAIL %s:%d: ", file, line);
+        vfprintf(stderr, fmt, ap);
+        fputc('\n', stderr);
+    }
+    pthread_mutex_unlock(&g_mu);
+}
+
+static void check_impl(int ok, const char *file, int line, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    report(ok, file, line, fmt, ap);
+    va_end(ap);
+}
+
+#define CHECK(cond, ...) check_impl(!!(cond), __FILE__, __LINE__, __VA_ARGS__)
+
+/* ===== Local socket helpers ===== */
+
+static int connect_local(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    struct timeval tv = { 4, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    return fd;
+}
+
+/* ===== Buffer tests ===== */
+
+static void test_buffers(void) {
+    buf_t b;
+    CHECK(buf_init(&b, 4) == 0, "buf_init");
+    CHECK(buf_append(&b, "abcd", 4) == 0, "append exact cap");
+    CHECK(b.len == 4 && b.capacity >= 4, "len after append");
+    CHECK(b.data[4] == '\0', "NUL invariant at capacity edge");
+    CHECK(strcmp(buf_cstr(&b), "abcd") == 0, "cstr");
+    CHECK(buf_append(&b, "e", 1) == 0, "append grows");
+    CHECK(strcmp(buf_cstr(&b), "abcde") == 0 && b.data[b.len] == '\0', "grow preserves data");
+    CHECK(buf_append(&b, NULL, 3) != 0, "append NULL payload rejected");
+    CHECK(buf_append(&b, "x", 0) == 0 && b.len == 5, "zero-length append is no-op");
+    CHECK(buf_append_str(&b, NULL) == 0, "append_str(NULL) no-op");
+    CHECK(buf_append_str(&b, "12345678901234567890") == 0, "append_str large");
+    CHECK(b.len == 25 && b.data[25] == '\0', "large append NUL");
+    buf_clear_drop(&b);
+    CHECK(b.len == 0 && strcmp(buf_cstr(&b), "") == 0, "clear_drop");
+    buf_free(&b);
+    CHECK(b.data == NULL && b.len == 0 && b.capacity == 0, "buf_free resets");
+
+    buf_t z = {0};
+    CHECK(strcmp(buf_cstr(&z), "") == 0, "buf_cstr on zeroed struct");
+    CHECK(buf_append(&z, "", 0) == 0 && z.data != NULL, "zero append allocates");
+    CHECK(z.data && z.data[0] == '\0', "zero append NUL");
+    buf_free(&z);
+}
+
+/* ===== JSON tests ===== */
+
+static void test_json(void) {
+    const char *doc =
+        "{\"s\":\"he\\\"llo\\n\",\"t\":true,\"f\":false,\"n\":-12.5,\"i\":42,"
+        "\"arr\":[1,\"x\",null],\"o\":{\"k\":true},\"e\":\"\",\"ns\":\"7.5\"}";
+    json_value_t *v = json_parse(doc);
+    CHECK(v != NULL, "parse valid doc");
+    if (v) {
+        CHECK(strcmp(json_get_string(v, "s"), "he\"llo\n") == 0, "escaped string");
+        CHECK(json_get_bool(v, "t") == 1, "bool true native");
+        CHECK(json_get_bool(v, "f") == 0, "bool false native");
+        CHECK(json_get_bool(v, "s") == 0, "bool on string is false");
+        CHECK(json_get_number(v, "n", 0) == -12.5, "number");
+        CHECK(json_get_number(v, "ns", 0) == 7.5, "number string");
+        CHECK(json_get_number(v, "t", 9.0) == 9.0, "number fallback on bool");
+        CHECK(json_get_number(v, "missing", 3.5) == 3.5, "number fallback missing");
+        CHECK(json_get_int(v, "i") == 42, "int");
+        CHECK(json_get_string(v, "missing") == NULL, "missing string");
+        CHECK(strcmp(json_get_string(v, "e"), "") == 0, "empty string");
+        json_value_t *arr = json_get_array(v, "arr");
+        CHECK(json_array_size(arr) == 3, "array size");
+        CHECK(json_array_get(arr, 1) && json_array_get(arr, 1)->type == JSON_STRING, "array item");
+        CHECK(json_array_get(arr, 3) == NULL, "array OOB");
+        json_value_t *o = json_get_object(v, "o");
+        CHECK(o && json_get_bool(o, "k") == 1, "nested object");
+        CHECK(json_get_object(v, "missing") == NULL, "missing object");
+
+        char *s = json_stringify(v);
+        CHECK(s != NULL, "stringify");
+        if (s) {
+            json_value_t *v2 = json_parse(s);
+            CHECK(v2 != NULL, "reparse stringified");
+            if (v2) {
+                CHECK(strcmp(json_get_string(v2, "s"), "he\"llo\n") == 0, "round-trip string");
+                CHECK(json_get_number(v2, "n", 0) == -12.5, "round-trip number");
+                CHECK(json_get_bool(v2, "t") == 1, "round-trip bool");
+                json_free(v2);
+            }
+            free(s);
+        }
+        json_free(v);
+    }
+
+    /* Unicode escapes and surrogate pairs. */
+    json_value_t *u = json_parse("{\"u\":\"\\u00e9\\ud83d\\ude00\"}");
+    CHECK(u != NULL, "parse unicode");
+    if (u) {
+        const char *s = json_get_string(u, "u");
+        static const unsigned char expect[] = { 0xC3, 0xA9, 0xF0, 0x9F, 0x98, 0x80, 0 };
+        CHECK(s && memcmp(s, expect, sizeof(expect)) == 0, "utf8 encode");
+        json_free(u);
+    }
+
+    /* Control character must be escaped on stringify, not emitted raw. */
+    json_value_t *c = json_parse("{\"a\":\"\\u0001x\"}");
+    CHECK(c != NULL, "parse control escape");
+    if (c) {
+        char *s = json_stringify(c);
+        CHECK(s && strstr(s, "\\u0001") != NULL, "stringify escapes control char: %s", s ? s : "(null)");
+        free(s);
+        json_free(c);
+    }
+
+    /* Malformed inputs must all be rejected. */
+    const char *bad[] = {
+        "", "{", "}", "{\"a\":}", "{\"a\":1,}", "[1,]", "{\"a\":01}",
+        "{\"a\":1", "{\"a\":1} x", "\"\\uD800\"", "\"\\uDC00\"",
+        "\"\\uD800\\u0041\"", "\"a\nb\"", "\"\\q\"", "{\"a\" 1}",
+        "{\"a\":1,\"a\"}", "[", "tru", "nul", "\"\\u12\"", "01", "-", ".5", "+1"
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        json_value_t *bv = json_parse(bad[i]);
+        CHECK(bv == NULL, "malformed rejected: %s", bad[i]);
+        json_free(bv);
+    }
+
+    /* Deep nesting beyond the depth cap is rejected, not a stack overflow. */
+    char deep[512];
+    size_t pos = 0;
+    for (int i = 0; i < 100; i++) deep[pos++] = '[';
+    for (int i = 0; i < 100; i++) deep[pos++] = ']';
+    deep[pos] = '\0';
+    json_value_t *dv = json_parse(deep);
+    CHECK(dv == NULL, "nesting depth limit");
+    json_free(dv);
+
+    /* Depth 10 is valid. */
+    char shallow[64];
+    pos = 0;
+    for (int i = 0; i < 10; i++) shallow[pos++] = '[';
+    for (int i = 0; i < 10; i++) shallow[pos++] = ']';
+    shallow[pos] = '\0';
+    dv = json_parse(shallow);
+    CHECK(dv != NULL, "nesting depth 10 accepted");
+    json_free(dv);
+}
+
+/* ===== DNS parser tests ===== */
+
+static size_t dns_put16(unsigned char *p, size_t off, uint16_t v) {
+    p[off++] = (unsigned char)(v >> 8);
+    p[off++] = (unsigned char)(v & 0xFF);
+    return off;
+}
+
+static size_t dns_put32(unsigned char *p, size_t off, uint32_t v) {
+    p[off++] = (unsigned char)(v >> 24);
+    p[off++] = (unsigned char)((v >> 16) & 0xFF);
+    p[off++] = (unsigned char)((v >> 8) & 0xFF);
+    p[off++] = (unsigned char)(v & 0xFF);
+    return off;
+}
+
+static size_t dns_put_name(unsigned char *p, size_t off, const char *name) {
+    const char *s = name;
+    while (*s) {
+        const char *dot = strchr(s, '.');
+        size_t n = dot ? (size_t)(dot - s) : strlen(s);
+        p[off++] = (unsigned char)n;
+        memcpy(p + off, s, n);
+        off += n;
+        s += n;
+        if (*s == '.') s++;
+    }
+    p[off++] = 0;
+    return off;
+}
+
+static size_t dns_build_answer(unsigned char *p, uint16_t rcode, int an_count,
+                               const unsigned char addrs[][4], const uint32_t ttls[]) {
+    size_t off = 0;
+    off = dns_put16(p, off, 0x1234);            /* tid */
+    off = dns_put16(p, off, (uint16_t)(0x8180 | rcode)); /* QR + RD + RA + rcode */
+    off = dns_put16(p, off, 1);                 /* qd */
+    off = dns_put16(p, off, (uint16_t)an_count);/* an */
+    off = dns_put16(p, off, 0);                 /* ns */
+    off = dns_put16(p, off, 0);                 /* ar */
+    off = dns_put_name(p, off, "example.com");
+    off = dns_put16(p, off, 1);
+    off = dns_put16(p, off, 1);
+    for (int i = 0; i < an_count; i++) {
+        off = dns_put16(p, off, 0xC00C);        /* compressed name -> question */
+        off = dns_put16(p, off, 1);             /* A */
+        off = dns_put16(p, off, 1);             /* IN */
+        off = dns_put32(p, off, ttls[i]);
+        off = dns_put16(p, off, 4);
+        memcpy(p + off, addrs[i], 4);
+        off += 4;
+    }
+    return off;
+}
+
+static void test_dns_parser(void) {
+    unsigned char pkt[512];
+    char ips[8][16];
+    size_t count = 99;
+    uint32_t ttl = 0;
+
+    const unsigned char addrs[2][4] = { {1, 2, 3, 4}, {5, 6, 7, 8} };
+    const uint32_t ttls[2] = { 300, 60 };
+    size_t len = dns_build_answer(pkt, 0, 2, addrs, ttls);
+    CHECK(dns_parse_response(pkt, len, 0x1234, ips, 8, &count, &ttl) == 0, "parse 2 A records");
+    CHECK(count == 2, "count=2 (got %zu)", count);
+    CHECK(strcmp(ips[0], "1.2.3.4") == 0 && strcmp(ips[1], "5.6.7.8") == 0, "ip order");
+    CHECK(ttl == 60, "min ttl (got %u)", ttl);
+
+    CHECK(dns_parse_response(pkt, len, 0x9999, ips, 8, &count, &ttl) == -1, "wrong tid rejected");
+
+    size_t l2 = dns_build_answer(pkt, 3, 0, NULL, NULL);
+    CHECK(dns_parse_response(pkt, l2, 0x1234, ips, 8, &count, &ttl) == -1, "NXDOMAIN rejected");
+
+    l2 = dns_build_answer(pkt, 0, 0, NULL, NULL);
+    CHECK(dns_parse_response(pkt, l2, 0x1234, ips, 8, &count, &ttl) == -1, "no answers rejected");
+
+    /* Truncated packet: cut the last address short. */
+    len = dns_build_answer(pkt, 0, 2, addrs, ttls);
+    CHECK(dns_parse_response(pkt, len - 2, 0x1234, ips, 8, &count, &ttl) == -1, "truncated rejected");
+
+    /* TC bit set -> reject so caller retries. */
+    len = dns_build_answer(pkt, 0, 2, addrs, ttls);
+    pkt[2] |= 0x02;
+    CHECK(dns_parse_response(pkt, len, 0x1234, ips, 8, &count, &ttl) == -1, "TC bit rejected");
+
+    /* Compression loop must not hang. */
+    unsigned char loop_pkt[64];
+    memset(loop_pkt, 0, sizeof(loop_pkt));
+    size_t lo = 0;
+    lo = dns_put16(loop_pkt, lo, 0x1234);
+    lo = dns_put16(loop_pkt, lo, 0x8180);
+    lo = dns_put16(loop_pkt, lo, 1);
+    lo = dns_put16(loop_pkt, lo, 0);
+    lo = dns_put16(loop_pkt, lo, 0);
+    lo = dns_put16(loop_pkt, lo, 0);
+    loop_pkt[lo++] = 0xC0; loop_pkt[lo++] = 0x0C; /* pointer to itself */
+    lo = dns_put16(loop_pkt, lo, 1);
+    lo = dns_put16(loop_pkt, lo, 1);
+    CHECK(dns_parse_response(loop_pkt, lo, 0x1234, ips, 8, &count, &ttl) == -1, "compression loop rejected");
+}
+
+/* ===== SOCKS5 / HTTP CONNECT tests ===== */
+
+typedef struct {
+    int mode;      /* 0 ok, 1 socks reject, 2 socks truncated, 3 http 200, 4 http 407 */
+    int req_ok;
+} net_scenario_t;
+
+static void net_handler(void *arg, int fd, SSL *ssl) {
+    net_scenario_t *sc = (net_scenario_t *)arg;
+    (void)ssl;
+    unsigned char buf[1024];
+
+    if (sc->mode <= 2) {
+        if (recv(fd, buf, 3, MSG_WAITALL) != 3 || buf[0] != 5 || buf[1] != 1 || buf[2] != 0)
+            return;
+        if (sc->mode == 1) {
+            unsigned char rej[2] = { 5, 0xFF };
+            send(fd, rej, 2, 0);
+            return;
+        }
+        unsigned char ok[2] = { 5, 0 };
+        send(fd, ok, 2, 0);
+        unsigned char head[4];
+        if (recv(fd, head, 4, MSG_WAITALL) != 4 || head[0] != 5 || head[1] != 1) return;
+        /* Our client sends ATYP=3 (domain) for "example.com". */
+        if (head[3] != 3) return;
+        unsigned char dlen = 0;
+        if (recv(fd, &dlen, 1, MSG_WAITALL) != 1) return;
+        char host[256];
+        if (recv(fd, host, dlen, MSG_WAITALL) != dlen) return;
+        unsigned char portb[2];
+        if (recv(fd, portb, 2, MSG_WAITALL) != 2) return;
+        uint16_t port = (uint16_t)((portb[0] << 8) | portb[1]);
+        if (dlen == 11 && memcmp(host, "example.com", 11) == 0 && port == 443)
+            sc->req_ok = 1;
+        if (sc->mode == 2) {
+            unsigned char part[2] = { 5, 0 };
+            send(fd, part, 2, 0);
+            return; /* close: client must fail reading rest of reply */
+        }
+        unsigned char rep[10] = { 5, 0, 0, 1, 127, 0, 0, 1, 0x1F, 0x90 };
+        send(fd, rep, sizeof(rep), 0);
+    } else {
+        char req[1024];
+        int n = mock_read_http_request(fd, NULL, req, sizeof(req));
+        if (n > 0 && strstr(req, "CONNECT example.com:443 HTTP/1.1") &&
+            strstr(req, "Host: example.com:443"))
+            sc->req_ok = 1;
+        if (sc->mode == 3) {
+            const char *r = "HTTP/1.1 200 Connection established\r\n\r\n";
+            mock_write_all(fd, NULL, r, strlen(r));
+        } else {
+            const char *r = "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n";
+            mock_write_all(fd, NULL, r, strlen(r));
+        }
+    }
+}
+
+static void test_net_handshakes(void) {
+    int modes[] = { 0, 1, 2, 3, 4 };
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        net_scenario_t sc = { .mode = modes[i], .req_ok = 0 };
+        uint16_t port = 0;
+        mock_server_t *srv = mock_server_start(0, net_handler, &sc, &port);
+        CHECK(srv != NULL, "net mock server start mode %d", modes[i]);
+        if (!srv) continue;
+        int fd = connect_local(port);
+        CHECK(fd >= 0, "connect mode %d", modes[i]);
+        int r = -99;
+        if (fd >= 0) {
+            if (modes[i] <= 2)
+                r = socks5_handshake(fd, "example.com", 443, 3);
+            else
+                r = http_connect_handshake(fd, "example.com", 443, 3);
+            close(fd);
+        }
+        mock_server_stop(srv);
+        int expect = (modes[i] == 0 || modes[i] == 3) ? 1 : 0;
+        CHECK(r == expect, "handshake mode %d returned %d", modes[i], r);
+        /* Mode 1 rejects at method selection, before any CONNECT request. */
+        if (modes[i] != 1)
+            CHECK(sc.req_ok, "handshake mode %d request parsed by server", modes[i]);
+    }
+}
+
+/* ===== TLS / HTTP tests ===== */
+
+typedef struct {
+    const char *resp;
+    size_t len;
+    int split_at;       /* if > 0, pause after this many bytes before sending rest */
+} tls_http_scenario_t;
+
+static void tls_http_handler(void *arg, int fd, SSL *ssl) {
+    tls_http_scenario_t *sc = (tls_http_scenario_t *)arg;
+    char req[2048];
+    mock_read_http_request(fd, ssl, req, sizeof(req));
+    if (sc->split_at > 0 && (size_t)sc->split_at < sc->len) {
+        mock_write_all(fd, ssl, sc->resp, (size_t)sc->split_at);
+        usleep(30000);
+        mock_write_all(fd, ssl, sc->resp + sc->split_at, sc->len - (size_t)sc->split_at);
+    } else {
+        mock_write_all(fd, ssl, sc->resp, sc->len);
+    }
+}
+
+static void test_http_response(const char *label, const char *raw, int split_at,
+                               int expect_rc, int expect_status,
+                               const char *expect_body, size_t expect_len) {
+    tls_http_scenario_t sc = { raw, strlen(raw), split_at };
+    uint16_t port = 0;
+    mock_server_t *srv = mock_server_start(1, tls_http_handler, &sc, &port);
+    if (!srv) { CHECK(0, "%s: server start", label); return; }
+
+    tls_ctx_t *ctx = tls_ctx_create(0, 0);
+    tls_conn_t *conn = ctx ? tls_connect(ctx, "127.0.0.1", port, 5) : NULL;
+    if (!conn) {
+        CHECK(0, "%s: tls_connect failed", label);
+        mock_server_stop(srv);
+        if (ctx) tls_ctx_free(ctx);
+        return;
+    }
+
+    http_resp_t resp;
+    int rc = http_request(conn, "GET", "/path", "example.com", NULL, NULL, 0, "test-ua", &resp);
+    CHECK(rc == expect_rc, "%s: rc=%d (want %d)", label, rc, expect_rc);
+    if (rc == 0 && expect_rc == 0) {
+        CHECK(resp.status_code == expect_status, "%s: status=%d (want %d)",
+              label, resp.status_code, expect_status);
+        CHECK(resp.body.len == expect_len &&
+              (expect_len == 0 || memcmp(resp.body.data, expect_body, expect_len) == 0),
+              "%s: body len=%zu (want %zu) data=%.60s",
+              label, resp.body.len, expect_len, buf_cstr(&resp.body));
+    }
+    http_resp_free(&resp);
+    tls_close(conn);
+    tls_ctx_free(ctx);
+    mock_server_stop(srv);
+}
+
+static void test_http_client(void) {
+    test_http_response("content-length",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello",
+        0, 0, 200, "hello", 5);
+
+    test_http_response("lowercase content-length",
+        "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nbody",
+        0, 0, 200, "body", 4);
+
+    test_http_response("chunked with trailer",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        "4\r\nWiki\r\n6;p=1\r\npedia \r\n0\r\nX-Trailer: yes\r\n\r\n",
+        40, 0, 200, "Wikipedia ", 10);
+
+    test_http_response("chunked lowercase header",
+        "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"
+        "3\r\nabc\r\n0\r\n\r\n",
+        0, 0, 200, "abc", 3);
+
+    test_http_response("close-delimited",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nclose-body",
+        0, 0, 200, "close-body", 10);
+
+    test_http_response("status 404",
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found",
+        0, 0, 404, "not found", 9);
+
+    test_http_response("truncated content-length",
+        "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc",
+        0, -1, 0, NULL, 0);
+
+    test_http_response("malformed status line",
+        "HTTP/1.1 ABC Nope\r\nContent-Length: 0\r\n\r\n",
+        0, -1, 0, NULL, 0);
+
+    test_http_response("malformed chunk size",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\nabc\r\n",
+        0, -1, 0, NULL, 0);
+
+    test_http_response("not HTTP at all",
+        "SSH-2.0-OpenSSH\r\n\r\n",
+        0, -1, 0, NULL, 0);
+
+    /* Header limit: tls_read_until boundary is exercised below too. */
+    test_http_response("empty body 204",
+        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
+        0, 0, 204, "", 0);
+}
+
+/* ===== tls_read_until boundary tests ===== */
+
+typedef struct {
+    const char *data;
+} raw_scenario_t;
+
+static void raw_send_handler(void *arg, int fd, SSL *ssl) {
+    raw_scenario_t *sc = (raw_scenario_t *)arg;
+    mock_write_all(fd, ssl, sc->data, strlen(sc->data));
+}
+
+static void test_tls_read_until_boundary(void) {
+    raw_scenario_t sc = { "ABCDEFGH\r\n\r\nTAIL" }; /* marker ends at offset 12 */
+    uint16_t port = 0;
+    mock_server_t *srv = mock_server_start(1, raw_send_handler, &sc, &port);
+    CHECK(srv != NULL, "read_until server start");
+    if (srv) {
+        tls_ctx_t *ctx = tls_ctx_create(0, 0);
+        tls_conn_t *conn = ctx ? tls_connect(ctx, "127.0.0.1", port, 5) : NULL;
+        CHECK(conn != NULL, "read_until connect");
+        if (conn) {
+            buf_t b;
+            buf_init(&b, 64);
+            int off = tls_read_until(conn, &b, "\r\n\r\n", 12);
+            CHECK(off == 12, "marker ending exactly at max_len accepted (got %d)", off);
+            CHECK(b.len >= 12 && memmem(b.data, b.len, "TAIL", 4) != NULL,
+                  "trailing bytes preserved");
+            buf_free(&b);
+            tls_close(conn);
+        }
+        if (ctx) tls_ctx_free(ctx);
+        mock_server_stop(srv);
+    }
+
+    raw_scenario_t sc2 = { "ABCDEFGHIJKLMNOPQRST\r\n\r\n" }; /* marker ends at offset 24 */
+    uint16_t port2 = 0;
+    srv = mock_server_start(1, raw_send_handler, &sc2, &port2);
+    CHECK(srv != NULL, "read_until limit server start");
+    if (srv) {
+        tls_ctx_t *ctx = tls_ctx_create(0, 0);
+        tls_conn_t *conn = ctx ? tls_connect(ctx, "127.0.0.1", port2, 5) : NULL;
+        CHECK(conn != NULL, "read_until limit connect");
+        if (conn) {
+            buf_t b;
+            buf_init(&b, 64);
+            int off = tls_read_until(conn, &b, "\r\n\r\n", 12);
+            CHECK(off == -1, "marker past max_len rejected (got %d)", off);
+            buf_free(&b);
+            tls_close(conn);
+        }
+        if (ctx) tls_ctx_free(ctx);
+        mock_server_stop(srv);
+    }
+}
+
+/* ===== WebSocket tests ===== */
+
+static size_t ws_build_frame(unsigned char *out, int fin, int opcode,
+                             const unsigned char *payload, size_t len,
+                             int masked, const unsigned char mask[4]) {
+    size_t p = 0;
+    out[p++] = (unsigned char)((fin ? 0x80 : 0) | (opcode & 0x0F));
+    if (len < 126) {
+        out[p++] = (unsigned char)((masked ? 0x80 : 0) | len);
+    } else {
+        out[p++] = (unsigned char)((masked ? 0x80 : 0) | 126);
+        out[p++] = (unsigned char)((len >> 8) & 0xFF);
+        out[p++] = (unsigned char)(len & 0xFF);
+    }
+    if (masked) {
+        memcpy(out + p, mask, 4);
+        p += 4;
+        for (size_t i = 0; i < len; i++)
+            out[p + i] = payload[i] ^ mask[i & 3];
+        p += len;
+    } else if (len > 0) {
+        memcpy(out + p, payload, len);
+        p += len;
+    }
+    return p;
+}
+
+typedef struct {
+    int saw_first;
+    int saw_second_ok;
+    int handshake_ok;
+    int pong_ok;
+    int fake_accept;
+} ws_scenario_t;
+
+static void ws_handler(void *arg, int fd, SSL *ssl) {
+    ws_scenario_t *sc = (ws_scenario_t *)arg;
+    char req[2048];
+    int n = mock_read_http_request(fd, ssl, req, sizeof(req));
+    if (n <= 0) return;
+    sc->handshake_ok = strstr(req, "GET /ws HTTP/1.1") != NULL &&
+                       strstr(req, "Upgrade: websocket") != NULL &&
+                       strstr(req, "Sec-WebSocket-Version: 13") != NULL &&
+                       strstr(req, "Origin:") == NULL &&
+                       strstr(req, "Sec-WebSocket-Protocol:") == NULL;
+
+    const char *kp = strstr(req, "Sec-WebSocket-Key: ");
+    if (!kp) return;
+    kp += strlen("Sec-WebSocket-Key: ");
+    const char *ke = strstr(kp, "\r\n");
+    if (!ke) return;
+    char key[64] = {0};
+    size_t klen = (size_t)(ke - kp);
+    if (klen >= sizeof(key)) return;
+    memcpy(key, kp, klen);
+
+    unsigned char combined[128];
+    const char *guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    size_t clen = klen + strlen(guid);
+    memcpy(combined, key, klen);
+    memcpy(combined + klen, guid, strlen(guid));
+    unsigned char sha[SHA_DIGEST_LENGTH];
+    SHA1(combined, clen, sha);
+    char accept[64] = {0};
+    EVP_EncodeBlock((unsigned char *)accept, sha, SHA_DIGEST_LENGTH);
+
+    char resp[512];
+    int rlen = snprintf(resp, sizeof(resp),
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+        "Sec-WebSocket-Accept: %s\r\n\r\n",
+        sc->fake_accept ? "AAAAinvalidacceptkeyAAAA=" : accept);
+    if (mock_write_all(fd, ssl, resp, (size_t)rlen) != 0) return;
+    if (sc->fake_accept) return;
+
+    /* Coalesce the first fragmented message, a ping, and a following text
+     * frame into direct back-to-back writes so they arrive together. */
+    unsigned char frames[256];
+    size_t fp = 0;
+    fp += ws_build_frame(frames + fp, 0, 0x1, (const unsigned char *)"Hello", 5, 0, NULL);
+    fp += ws_build_frame(frames + fp, 0, 0x0, (const unsigned char *)" ", 1, 0, NULL);
+    fp += ws_build_frame(frames + fp, 1, 0x0, (const unsigned char *)"world", 5, 0, NULL);
+    fp += ws_build_frame(frames + fp, 1, 0x9, (const unsigned char *)"p", 1, 0, NULL);
+    fp += ws_build_frame(frames + fp, 1, 0x1, (const unsigned char *)"after-ping", 10, 0, NULL);
+    if (mock_write_all(fd, ssl, frames, fp) != 0) return;
+
+    /* Read two client frames: auto-pong for "p", then the explicit text. Each
+     * client frame must be masked. */
+    for (int i = 0; i < 2; i++) {
+        unsigned char hdr[2];
+        if (SSL_read(ssl, hdr, 2) != 2) return;
+        int op = hdr[0] & 0x0F;
+        int masked = (hdr[1] & 0x80) != 0;
+        size_t len = hdr[1] & 0x7F;
+        unsigned char mask[4];
+        if (SSL_read(ssl, mask, 4) != 4) return;
+        unsigned char payload[64];
+        if (len >= sizeof(payload)) return;
+        if (SSL_read(ssl, payload, (int)len) != (int)len) return;
+        for (size_t k = 0; k < len; k++) payload[k] ^= mask[k & 3];
+        if (i == 0) {
+            sc->pong_ok = masked && op == 0xA && len == 1 && payload[0] == 'p';
+        } else {
+            sc->saw_second_ok = masked && op == 0x1 && len == 11 &&
+                                memcmp(payload, "from-client", 11) == 0;
+        }
+    }
+
+    unsigned char closef[32];
+    size_t cfp = ws_build_frame(closef, 1, 0x8, (const unsigned char *)"bye", 3, 0, NULL);
+    mock_write_all(fd, ssl, closef, cfp);
+    sc->saw_first = 1;
+}
+
+static void test_websocket(void) {
+    ws_scenario_t sc;
+    memset(&sc, 0, sizeof(sc));
+    uint16_t port = 0;
+    mock_server_t *srv = mock_server_start(1, ws_handler, &sc, &port);
+    CHECK(srv != NULL, "ws server start");
+    if (srv) {
+        tls_ctx_t *ctx = tls_ctx_create(0, 0);
+        tls_conn_t *conn = ctx ? tls_connect(ctx, "127.0.0.1", port, 5) : NULL;
+        CHECK(conn != NULL, "ws connect");
+        if (conn) {
+            int hs = ws_handshake(conn, "127.0.0.1", "/ws", NULL, NULL);
+            CHECK(hs == 1, "ws handshake with coalesced first frames");
+            if (hs == 1) {
+                int op = -1;
+                buf_t pl;
+                buf_init(&pl, 64);
+                int r = ws_recv_frame(conn, &op, &pl, 5);
+                CHECK(r == 1 && op == 0x1 && pl.len == 11 &&
+                      memcmp(pl.data, "Hello world", 11) == 0,
+                      "fragmented text reassembled (r=%d op=%d len=%zu)",
+                      r, op, pl.len);
+                /* The ping queued behind the completed message is processed on
+                 * the next read: client answers pong then yields "after-ping". */
+                buf_clear_drop(&pl);
+                r = ws_recv_frame(conn, &op, &pl, 5);
+                CHECK(r == 1 && op == 0x1 && pl.len == 10 &&
+                      memcmp(pl.data, "after-ping", 10) == 0,
+                      "message after ping (r=%d op=%d len=%zu)", r, op, pl.len);
+                CHECK(ws_send_frame(conn, 0x1, "from-client", 11) == 1, "ws send masked text");
+                buf_clear_drop(&pl);
+                r = ws_recv_frame(conn, &op, &pl, 5);
+                CHECK(r == 0 && op == 0x8 && pl.len == 3 &&
+                      memcmp(pl.data, "bye", 3) == 0,
+                      "ws close frame (r=%d op=%d len=%zu)", r, op, pl.len);
+                buf_free(&pl);
+            }
+            tls_close(conn);
+        }
+        if (ctx) tls_ctx_free(ctx);
+        mock_server_stop(srv);
+        CHECK(sc.handshake_ok, "ws request headers/plain upgrade");
+        CHECK(sc.pong_ok, "client auto-pong masked");
+        CHECK(sc.saw_second_ok, "client text frame masked");
+    }
+
+    /* Wrong Sec-WebSocket-Accept must be rejected. */
+    memset(&sc, 0, sizeof(sc));
+    sc.fake_accept = 1;
+    port = 0;
+    srv = mock_server_start(1, ws_handler, &sc, &port);
+    CHECK(srv != NULL, "ws bad-accept server start");
+    if (srv) {
+        tls_ctx_t *ctx = tls_ctx_create(0, 0);
+        tls_conn_t *conn = ctx ? tls_connect(ctx, "127.0.0.1", port, 5) : NULL;
+        CHECK(conn != NULL, "ws bad-accept connect");
+        if (conn) {
+            CHECK(ws_handshake(conn, "127.0.0.1", "/ws", NULL, NULL) == 0,
+                  "ws handshake rejects bad accept key");
+            tls_close(conn);
+        }
+        if (ctx) tls_ctx_free(ctx);
+        mock_server_stop(srv);
+    }
+}
+
+/* ===== Status module tests (configurable thresholds, JSON builders) ===== */
+
+static void test_status_module(void) {
+    device_status_t st;
+    status_sample(&st);
+    CHECK(st.cpu_usage >= 0.0 && st.cpu_usage <= 100.0, "status cpu in range");
+    CHECK(st.mem_usage >= 0.0 && st.mem_usage <= 100.0, "status mem in range");
+    CHECK(st.bw > 0.0, "status bw positive");
+    CHECK(st.idle == 0 || st.idle == 1, "status idle bool");
+
+    /* First call primes; immediate second call must be served from cache
+     * (fast and consistent). */
+    uint64_t t0 = time_ms();
+    for (int i = 0; i < 100; i++) status_sample(&st);
+    uint64_t dt = time_ms() - t0;
+    CHECK(dt < 250, "100 cached status samples took %llu ms", (unsigned long long)dt);
+
+    status_configure(1, 1, 0.0);
+    status_sample(&st);
+    /* With impossible thresholds idle must be false regardless of current cpu. */
+    CHECK(st.idle == 0, "threshold configure lowers idle gate");
+
+    status_configure(100, 100, 0.0);
+    status_sample(&st);
+    CHECK(st.idle == 1, "threshold configure raises idle gate");
+
+    status_configure(70, 90, 0.2);
+
+    char out[2048];
+    memset(&st, 0, sizeof(st));
+    st.idle = 1;
+    st.cpu_usage = 12.3;
+    st.mem_usage = 45.6;
+    st.bw = 2048.0;
+    st.raw_bw = 1024.0;
+    st.battery_level = 1.0;
+    st.wifi_connected = 1;
+    st.ipv6_supported = 1;
+    CHECK(status_build_get_reply(&st, out, sizeof(out)) == 0, "status get reply builds");
+    json_value_t *j = json_parse(out);
+    CHECK(j != NULL, "status get reply is valid JSON");
+    if (j) {
+        CHECK(json_get_bool(j, "idle") == 1, "status JSON idle native bool");
+        CHECK(json_get_bool(j, "wifi_connected") == 1, "status JSON bool fields");
+        json_free(j);
+    }
+
+    CHECK(status_build_send_body(&st, "cid\"needle", out, sizeof(out)) == 0, "status send body builds");
+    j = json_parse(out);
+    CHECK(j != NULL, "status send body is valid JSON even with quote in cid");
+    if (j) {
+        CHECK(strcmp(json_get_string(j, "cid"), "cid\"needle") == 0, "cid escaped");
+        json_free(j);
+    }
+    CHECK(status_build_get_reply(&st, out, 10) == -1, "status truncation detected");
+}
+
+int main(void) {
+    test_buffers();
+    test_json();
+    test_dns_parser();
+    test_net_handshakes();
+    test_http_client();
+    test_tls_read_until_boundary();
+    test_websocket();
+    test_status_module();
+
+    printf("tests: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

@@ -14,3 +14,5 @@ oldcid
 
 # editor / tooling
 .slim/
+tests/obj/
+tests/run_tests

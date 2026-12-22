@@ -3,109 +3,164 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdarg.h>
-#include <unistd.h>
-#include <fcntl.h>
 #include <errno.h>
-#include <time.h>
-#include <pthread.h>
+#include <unistd.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/select.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <arpa/inet.h>
-#include <netdb.h>
-#include <openssl/ssl.h>
-#include <openssl/err.h>
-#include <openssl/x509v3.h>
-#include <openssl/sha.h>
-#include <openssl/evp.h>
-#include <openssl/rand.h>
 
-/* ===== Proxy Protocol ===== */
-int socks5_handshake(int sock, const char *target_host, uint16_t target_port, int timeout_sec) {
+/* ===== Proxy handshakes =====
+ * Both handshakes run on a blocking socket with SO_RCVTIMEO/SO_SNDTIMEO set.
+ * Every read/write is looped until complete (or timeout/EOF) so a proxy that
+ * dribbles bytes or returns a truncated response cannot desynchronise the
+ * stream or leave us acting on a partially-read reply. */
+
+static int send_all(int sock, const void *buf, size_t len) {
+    const unsigned char *p = (const unsigned char *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(sock, p + sent, len - sent, MSG_NOSIGNAL);
+        if (n > 0) { sent += (size_t)n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        return -1;
+    }
+    return 0;
+}
+
+static int recv_exact(int sock, void *buf, size_t len) {
+    unsigned char *p = (unsigned char *)buf;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = recv(sock, p + got, len - got, 0);
+        if (n > 0) { got += (size_t)n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        return -1;
+    }
+    return 0;
+}
+
+static void apply_timeout(int sock, int timeout_sec) {
+    if (timeout_sec <= 0) timeout_sec = 10;
     struct timeval tv = {timeout_sec, 0};
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    
-    /* Method selection: no auth */
-    unsigned char req[] = {0x05, 0x01, 0x00};
-    if (send(sock, req, sizeof(req), 0) != sizeof(req)) return 0;
-    
-    unsigned char resp[2];
-    if (recv(sock, resp, 2, 0) != 2) return 0;
+}
+
+int socks5_handshake(int sock, const char *target_host, uint16_t target_port, int timeout_sec) {
+    if (sock < 0 || !target_host || !target_host[0] || target_port == 0) return 0;
+    apply_timeout(sock, timeout_sec);
+
+    /* Method selection: no authentication. */
+    const unsigned char hello[3] = {0x05, 0x01, 0x00};
+    if (send_all(sock, hello, sizeof(hello)) != 0) return 0;
+
+    unsigned char resp[4];
+    if (recv_exact(sock, resp, 2) != 0) return 0;
     if (resp[0] != 0x05 || resp[1] != 0x00) return 0;
-    
-    /* Connect request. SOCKS5 ATYP=3 carries a length-prefixed domain name
-     * (max 255 bytes), so the buffer must hold 4 + 1 + name + 2. Refuse hosts
-     * that do not fit instead of writing past the stack buffer — an unbounded
-     * memcpy here is what produced "*** buffer overflow detected ***" aborts
-     * under -O2 (fortify) on long/corrupt hostnames. */
+
+    /* Build CONNECT request. Use ATYP 1/4 for IP literals so servers that
+     * reject remote DNS for IP strings still work, domain otherwise. */
     size_t host_len = strlen(target_host);
-    unsigned char connect_req[256];
-    if (host_len == 0 || host_len + 5 + 2 > sizeof(connect_req)) {
-        log_warn("socks5: refusing over-long target host (%zu bytes)", host_len);
+    unsigned char req[4 + 1 + 255 + 2];
+    size_t pos = 0;
+    req[pos++] = 0x05; /* VER */
+    req[pos++] = 0x01; /* CMD = CONNECT */
+    req[pos++] = 0x00; /* RSV */
+
+    unsigned char addr4[4];
+    unsigned char addr6[16];
+    if (inet_pton(AF_INET, target_host, addr4) == 1) {
+        req[pos++] = 0x01;
+        memcpy(req + pos, addr4, 4);
+        pos += 4;
+    } else if (inet_pton(AF_INET6, target_host, addr6) == 1) {
+        req[pos++] = 0x04;
+        memcpy(req + pos, addr6, 16);
+        pos += 16;
+    } else {
+        if (host_len == 0 || host_len > 255) {
+            log_warn("socks5: refusing invalid target host length (%zu)", host_len);
+            return 0;
+        }
+        req[pos++] = 0x03;
+        req[pos++] = (unsigned char)host_len;
+        memcpy(req + pos, target_host, host_len);
+        pos += host_len;
+    }
+    req[pos++] = (unsigned char)((target_port >> 8) & 0xFF);
+    req[pos++] = (unsigned char)(target_port & 0xFF);
+
+    if (send_all(sock, req, pos) != 0) return 0;
+
+    /* Reply: VER REP RSV ATYP BND.ADDR BND.PORT. Read the full address (even
+     * though we discard it) so no bytes are left to desync TLS. */
+    unsigned char head[4];
+    if (recv_exact(sock, head, sizeof(head)) != 0) return 0;
+    if (head[0] != 0x05 || head[1] != 0x00) {
+        log_debug("socks5: CONNECT rejected rep=0x%02x", head[1]);
         return 0;
     }
-    connect_req[0] = 0x05;  /* VER */
-    connect_req[1] = 0x01;  /* CMD = CONNECT */
-    connect_req[2] = 0x00;  /* RSV */
-    connect_req[3] = 0x03;  /* ATYP = DOMAINNAME */
-    connect_req[4] = (unsigned char)host_len;
-    memcpy(connect_req + 5, target_host, host_len);
-    connect_req[5 + host_len] = (target_port >> 8) & 0xFF;
-    connect_req[6 + host_len] = target_port & 0xFF;
-    
-    if (send(sock, connect_req, 7 + host_len, 0) != (int)(7 + host_len)) return 0;
-    
-    unsigned char connect_resp[4];
-    if (recv(sock, connect_resp, 4, 0) != 4) return 0;
-    if (connect_resp[0] != 0x05 || connect_resp[1] != 0x00) return 0;
-    
-    /* Skip BND.ADDR */
-    unsigned char atyp = connect_resp[3];
-    if (atyp == 0x01) {  /* IPv4 */
-        recv(sock, connect_resp, 4, 0);
-    } else if (atyp == 0x04) {  /* IPv6 */
-        recv(sock, connect_resp, 16, 0);
-    } else if (atyp == 0x03) {  /* Domain */
-        unsigned char len;
-        recv(sock, &len, 1, 0);
-        recv(sock, connect_resp, len, 0);
+    size_t skip = 0;
+    if (head[3] == 0x01) {
+        skip = 4;
+    } else if (head[3] == 0x04) {
+        skip = 16;
+    } else if (head[3] == 0x03) {
+        unsigned char dlen = 0;
+        if (recv_exact(sock, &dlen, 1) != 0) return 0;
+        skip = dlen;
+    } else {
+        log_debug("socks5: invalid address type 0x%02x", head[3]);
+        return 0;
     }
-    /* Skip BND.PORT */
-    recv(sock, connect_resp, 2, 0);
-    
+    unsigned char scratch[16 + 2];
+    if (skip > sizeof(scratch)) return 0;
+    if (recv_exact(sock, scratch, skip + 2) != 0) return 0;
     return 1;
 }
 
 int http_connect_handshake(int sock, const char *target_host, uint16_t target_port, int timeout_sec) {
-    struct timeval tv = {timeout_sec, 0};
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    
-    char req[512];
+    if (sock < 0 || !target_host || !target_host[0] || target_port == 0) return 0;
+    apply_timeout(sock, timeout_sec);
+
+    char req[1024];
     int len = snprintf(req, sizeof(req),
-        "CONNECT %s:%d HTTP/1.1\r\n"
-        "Host: %s:%d\r\n"
+        "CONNECT %s:%u HTTP/1.1\r\n"
+        "Host: %s:%u\r\n"
         "Proxy-Connection: keep-alive\r\n"
         "\r\n",
-        target_host, target_port, target_host, target_port);
-    
-    if (send(sock, req, len, 0) != len) return 0;
-    
-    /* Read response headers */
-    char buf[1024];
-    size_t pos = 0;
-    while (pos < sizeof(buf) - 1) {
-        int r = recv(sock, buf + pos, 1, 0);
-        if (r <= 0) return 0;
-        pos++;
-        if (pos >= 4 && memcmp(buf + pos - 4, "\r\n\r\n", 4) == 0) break;
-    }
-    buf[pos] = '\0';
-    
-    return (strstr(buf, " 200 ") != NULL || strstr(buf, " 200\r\n") != NULL);
-}
+        target_host, (unsigned)target_port, target_host, (unsigned)target_port);
+    if (len <= 0 || len >= (int)sizeof(req)) return 0;
+    if (send_all(sock, req, (size_t)len) != 0) return 0;
 
+    char buf[4096];
+    size_t pos = 0;
+    int header_done = 0;
+    while (pos < sizeof(buf) - 1) {
+        ssize_t n = recv(sock, buf + pos, sizeof(buf) - 1 - pos, 0);
+        if (n > 0) {
+            pos += (size_t)n;
+            buf[pos] = '\0';
+            if (memmem(buf, pos, "\r\n\r\n", 4) != NULL) {
+                header_done = 1;
+                break;
+            }
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        return 0;
+    }
+    if (!header_done) return 0;
+
+    /* Status line: HTTP/1.x SP NNN ... */
+    if (pos < 12 || strncmp(buf, "HTTP/", 5) != 0) return 0;
+    char *sp = memchr(buf, ' ', pos);
+    if (!sp) return 0;
+    char *endp = NULL;
+    long code = strtol(sp + 1, &endp, 10);
+    if (endp == sp + 1 || code != 200) {
+        log_debug("http_connect: rejected status=%ld", code);
+        return 0;
+    }
+    return 1;
+}

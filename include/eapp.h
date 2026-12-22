@@ -127,19 +127,42 @@ int  buf_init(buf_t *b, size_t cap);
 void buf_free(buf_t *b);
 int  buf_append(buf_t *b, const void *data, size_t len);
 int  buf_append_str(buf_t *b, const char *s);
+void buf_clear_drop(buf_t *b);
+const char *buf_cstr(const buf_t *b);   /* always NUL-terminated, never NULL */
 
 /* ===== DNS ===== */
+/* Resolve to the first A record (IPv4 literal echoed unchanged). Results are
+ * cached for their TTL; the system resolver is preferred, raw UDP DNS is the
+ * fallback. */
 int dns_resolve_a(const char *hostname, char *ip_out, size_t len);
+/* Caller frees each returned string. */
 int dns_resolve_a_multi(const char *hostname, char **ips, size_t max, size_t *count);
+/* Wire-format response parser (exposed for tests and reuse): validates TXID,
+ * QR/RCODE/TC, bounds and compression pointers; returns A records. */
+int dns_parse_response(const unsigned char *pkt, size_t len, uint16_t expect_tid,
+                       char ips[][16], size_t max_ips, size_t *count,
+                       uint32_t *ttl);
+void dns_cache_clear(void);
+size_t dns_cache_size(void);
 
 /* ===== TLS / WS ===== */
 tls_ctx_t *tls_ctx_create(int verify_hostname, int pin_certs);
 void tls_ctx_free(tls_ctx_t *ctx);
+/* Low-level blocking TCP connect to host:port with connect timeout and
+ * multi-address fallback. Returns socket fd or -1. */
+int tcp_connect_host(const char *host, uint16_t port, int timeout_sec);
+/* Wrap an already-connected socket in TLS. Takes ownership of sock (closes it
+ * on failure). Sends SNI and enforces hostname verification when the context
+ * was created with verify_hostname=1. Returns NULL on failure. */
+tls_conn_t *tls_attach_socket(tls_ctx_t *ctx, int sock, const char *sni_host,
+                              int timeout_sec);
 tls_conn_t *tls_connect(tls_ctx_t *ctx, const char *host, uint16_t port, int timeout_sec);
 tls_conn_t *tls_connect_sni(tls_ctx_t *ctx, const char *connect_host, const char *sni_host,
                             uint16_t port, int timeout_sec);
 int tls_write(tls_conn_t *c, const void *data, size_t len);
 int tls_read(tls_conn_t *c, void *buf, size_t len);
+/* Read until marker is found; stores raw bytes (including marker) in buf and
+ * returns offset just past marker, or -1 on error/timeout/limit. */
 int tls_read_until(tls_conn_t *c, buf_t *buf, const char *marker, size_t max_len);
 void tls_close(tls_conn_t *c);
 
@@ -150,15 +173,28 @@ void tls_close(tls_conn_t *c);
  * A wrong mapping causes a 400% CPU busy loop. */
 int tls_read_full(tls_conn_t *c, void *buf, size_t len, int timeout_sec);
 
+/* HTTP/1.1 request over TLS. resp is initialized from scratch (no need to
+ * zero/pre-init it); Connection: close framing, chunked bodies decoded, body
+ * capped at 16 MiB. Returns 0 when a complete HTTP response was received,
+ * -1 on transport/parse error. */
 int http_request(tls_conn_t *c, const char *method, const char *path, const char *host,
                  const char *content_type, const void *body, size_t body_len,
                  const char *user_agent, http_resp_t *resp);
 void http_resp_free(http_resp_t *resp);
+/* Plain HTTP GET (port 80) for public lookup APIs. Copies body into out
+ * (NUL-terminated) on HTTP 200. Returns 0 on success. */
+int http_get_plain(const char *host, const char *path, char *out, size_t outsz,
+                   int timeout_sec);
 
 /* WebSocket framing. Opcodes 0x1 text, 0x2 binary, 0x8 close, 0x9 ping, 0xA pong.
- * Returns: 1 frame, 0 fragment/fin0, -2 idle timeout, -1 desync/fatal. */
+ * Returns: 1 complete message (fragments reassembled; ping/pong handled
+ * internally), 0 close frame (opcode 0x8), -2 idle timeout before any byte,
+ * -1 desync/fatal. Caller payload must be initialized or zeroed. */
 int ws_send_frame(tls_conn_t *c, int opcode, const void *data, size_t len);
 int ws_recv_frame(tls_conn_t *c, int *opcode, buf_t *payload, int timeout_sec);
+/* Client WebSocket upgrade. NULL/"" origin and subprotocol omit those headers
+ * (plain upgrade); non-empty values are sent verbatim. Returns 1 on 101 with
+ * a valid Sec-WebSocket-Accept, 0 otherwise. */
 int ws_handshake(tls_conn_t *c, const char *host, const char *path,
                  const char *origin, const char *subprotocol);
 
@@ -195,12 +231,17 @@ json_value_t *json_parse(const char *str);
 void json_free(json_value_t *v);
 const char *json_get_string(json_value_t *obj, const char *key);
 int json_get_int(json_value_t *obj, const char *key);
+/* Numeric value (native number or numeric string); returns def when missing or
+ * not a finite number. */
+double json_get_number(json_value_t *obj, const char *key, double def);
 /* Must read JSON_BOOL natively — delegating to json_get_string misses true/false. */
 int json_get_bool(json_value_t *obj, const char *key);
 json_value_t *json_get_object(json_value_t *obj, const char *key);
 json_value_t *json_get_array(json_value_t *obj, const char *key);
 size_t json_array_size(json_value_t *arr);
 json_value_t *json_array_get(json_value_t *arr, size_t idx);
+/* Serialize to a newly allocated JSON string (caller frees); NULL on OOM. */
+char *json_stringify(json_value_t *v);
 
 /* ===== Proxy transport ===== */
 int socks5_handshake(int sock, const char *host, uint16_t port, int timeout_sec);
@@ -246,8 +287,13 @@ typedef struct {
     long num_streams;
 } device_status_t;
 
-/* Fill from live system state (cpu/mem/bw) or from idle_metrics-safe defaults. */
+/* Fill from live system state (cpu/mem/bw) or from idle_metrics-safe defaults.
+ * Thread-safe and non-blocking: samples are cached and refreshed at most every
+ * 500 ms, so dozens of worker threads can call this without stalling. */
 void status_sample(device_status_t *st);
+/* Apply idle_metrics thresholds from sdk_config (cpu/mem percent, battery
+ * fraction). Safe to call before or after workers start. */
+void status_configure(int max_cpu_usage, int max_mem_usage, double min_battery);
 /* JSON body for status_get reply (ipc_result). Caller frees. */
 int status_build_get_reply(const device_status_t *st, char *out, size_t outlen);
 /* JSON body for status_send heartbeat (ipc_post). Caller frees. */
