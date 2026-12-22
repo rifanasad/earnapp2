@@ -13,7 +13,7 @@ BIN := earnappd
 TEST_SRC := $(wildcard tests/*.c)
 TEST_OBJ := $(TEST_SRC:tests/%.c=tests/obj/%.o)
 TEST_BIN := tests/run_tests
-TEST_DEPS := obj/common.o obj/tls.o obj/ws.o obj/net.o obj/util.o obj/status.o
+TEST_DEPS := obj/common.o obj/tls.o obj/ws.o obj/net.o obj/util.o obj/status.o obj/proxy.o obj/registry.o obj/config.o
 
 all: $(BIN)
 

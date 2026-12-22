@@ -14,9 +14,16 @@
 #include <arpa/inet.h>
 
 /* ===== Client-plane HTTP with automatic host fallback (see bottom) ===== */
+typedef struct {
+    proxy_type_t type;
+    const char *host;   /* NULL/empty = direct */
+    uint16_t port;
+} reg_route_t;
+
 static int client_request(const char *method, const char *path,
                           const char *body, size_t body_len,
-                          const char *content_type, http_resp_t *resp);
+                          const char *content_type, const reg_route_t *route,
+                          http_resp_t *resp);
 
 /* ===== Registration rate gate =====
  * The server limits /install_device per source IP: a concurrent burst of 30
@@ -27,13 +34,24 @@ static int client_request(const char *method, const char *path,
 static pthread_mutex_t g_reg_gate_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_reg_next_slot_ms = 0;
 
+static int reg_sleep_ms(long ms) {
+    long left = ms > 0 ? ms : 0;
+    while (left > 0) {
+        if (daemon_shutting_down()) return 1;
+        long step = left > 100 ? 100 : left;
+        sleep_ms(step);
+        left -= step;
+    }
+    return daemon_shutting_down() ? 1 : 0;
+}
+
 static void reg_rate_wait(void) {
     pthread_mutex_lock(&g_reg_gate_mu);
     uint64_t now = time_ms();
     uint64_t slot = (now > g_reg_next_slot_ms) ? now : g_reg_next_slot_ms;
     g_reg_next_slot_ms = slot + REG_MIN_INTERVAL_MS;
     pthread_mutex_unlock(&g_reg_gate_mu);
-    if (slot > now) sleep_ms((long)(slot - now));
+    if (slot > now) reg_sleep_ms((long)(slot - now));
 }
 
 static long parse_retry_after_ms(const http_resp_t *resp) {
@@ -64,8 +82,8 @@ static int response_has_ok(const http_resp_t *resp) {
 }
 
 static int do_register(const char *uuid, proxy_type_t ptype, const char *phost, uint16_t pport, char *url_out, size_t url_len, int max_attempts) {
-    (void)ptype; (void)phost; (void)pport;
     if (!uuid || !uuid[0]) return -1;
+    reg_route_t route = { ptype, (phost && phost[0] && pport) ? phost : NULL, pport };
     if (max_attempts < 1) max_attempts = 1;
     /* The link the user must open while signed in to attach this node to the
      * account. EarnApp only turns a device green after it is linked. */
@@ -89,7 +107,7 @@ static int do_register(const char *uuid, proxy_type_t ptype, const char *phost, 
         reg_rate_wait();
         http_resp_t resp = {0};
         int rc = client_request("POST", "/install_device", body, (size_t)blen,
-                                "application/json", &resp);
+                                "application/json", &route, &resp);
         int status = resp.status_code;
         long retry_after = (status == 429) ? parse_retry_after_ms(&resp) : -1;
 
@@ -109,7 +127,7 @@ static int do_register(const char *uuid, proxy_type_t ptype, const char *phost, 
             if (daemon_shutting_down()) return -1;
             long delay_ms = (long)(1500 + attempt * 3000) + (rand() % 800);
             if (retry_after > delay_ms) delay_ms = retry_after;
-            sleep_ms(delay_ms);
+            if (reg_sleep_ms(delay_ms)) return -1;
         }
     }
     return -1;
@@ -118,7 +136,7 @@ static int do_register(const char *uuid, proxy_type_t ptype, const char *phost, 
 /* ---- is_ip_blocked: gate check the SDK makes before relaying ---- */
 int is_ip_blocked(const char *uuid, const char *ver, const char *arch,
                   proxy_type_t ptype, const char *phost, uint16_t pport) {
-    (void)ptype; (void)phost; (void)pport;
+    reg_route_t route = { ptype, (phost && phost[0] && pport) ? phost : NULL, pport };
     char path[EAPP_MAX_URL];
     int pl = snprintf(path, sizeof(path),
                       "/is_ip_blocked?uuid=%s&version=%s&arch=%s&appid=%s",
@@ -127,7 +145,7 @@ int is_ip_blocked(const char *uuid, const char *ver, const char *arch,
     if (pl <= 0 || pl >= (int)sizeof(path)) return -1;
 
     http_resp_t resp = {0};
-    int rc = client_request("GET", path, NULL, 0, "application/json", &resp);
+    int rc = client_request("GET", path, NULL, 0, "application/json", &route, &resp);
     if (rc != 0) { http_resp_free(&resp); return -1; }
 
     int blocked = -1;
@@ -145,15 +163,15 @@ int is_ip_blocked(const char *uuid, const char *ver, const char *arch,
 /* ---- get_bw_stats: reported bandwidth + lifetime earnings ---- */
 int get_bw_stats(const char *uuid, proxy_type_t ptype, const char *phost, uint16_t pport,
                  char *out, size_t outlen) {
-    (void)ptype; (void)phost; (void)pport;
     if (!out || outlen == 0) return -1;
     out[0] = '\0';
+    reg_route_t route = { ptype, (phost && phost[0] && pport) ? phost : NULL, pport };
     char path[EAPP_MAX_URL];
     int pl = snprintf(path, sizeof(path), "/get_bw_stats?uuid=%s", uuid ? uuid : "");
     if (pl <= 0 || pl >= (int)sizeof(path)) return -1;
 
     http_resp_t resp = {0};
-    int rc = client_request("GET", path, NULL, 0, "application/json", &resp);
+    int rc = client_request("GET", path, NULL, 0, "application/json", &route, &resp);
     if (rc != 0) { http_resp_free(&resp); return -1; }
     if (resp.status_code == 200 && resp.body.len > 0 && resp.body.data) {
         size_t n = resp.body.len < outlen - 1 ? resp.body.len : outlen - 1;
@@ -183,7 +201,7 @@ int node_is_linked(const char *uuid, char *user_out, size_t user_len) {
     if (pl <= 0 || pl >= (int)sizeof(path)) return -1;
 
     http_resp_t resp = {0};
-    int rc = client_request("GET", path, NULL, 0, "application/json", &resp);
+    int rc = client_request("GET", path, NULL, 0, "application/json", NULL, &resp);
     if (rc != 0 || resp.status_code != 200 || resp.body.len == 0 || !resp.body.data) {
         http_resp_free(&resp);
         return -1;
@@ -220,14 +238,30 @@ int register_node(const char *uuid, proxy_type_t ptype, const char *phost, uint1
  * canonical host first, then fall back to the front, sending the original
  * Host header so the API behaves identically. */
 
-static int client_attempt(const char *connect_host, const char *sni_host,
-                              const char *method, const char *path,
-                              const char *body, size_t body_len,
-                              const char *content_type, const char *host_header,
-                              http_resp_t *resp) {
+static int client_attempt(const reg_route_t *route,
+                          const char *connect_host, const char *sni_host,
+                          const char *method, const char *path,
+                          const char *body, size_t body_len,
+                          const char *content_type, const char *host_header,
+                          http_resp_t *resp) {
     tls_ctx_t *ctx = tls_ctx_create(1, 0);
     if (!ctx) return -1;
-    tls_conn_t *conn = tls_connect_sni(ctx, connect_host, sni_host, 443, 10);
+    tls_conn_t *conn = NULL;
+    if (route && route->host && route->host[0] && route->port) {
+        int sock = tcp_connect_host(route->host, route->port, 10);
+        if (sock >= 0) {
+            int ok = (route->type == PROXY_SOCKS5)
+                ? socks5_handshake(sock, connect_host, 443, 10)
+                : http_connect_handshake(sock, connect_host, 443, 10);
+            if (!ok) {
+                close(sock);
+            } else {
+                conn = tls_attach_socket(ctx, sock, sni_host, 10);
+            }
+        }
+    } else {
+        conn = tls_connect_sni(ctx, connect_host, sni_host, 443, 10);
+    }
     if (!conn) { tls_ctx_free(ctx); return -1; }
     int rc = http_request(conn, method, path, host_header, content_type,
                           body, body_len, EAPP_UA, resp);
@@ -236,41 +270,58 @@ static int client_attempt(const char *connect_host, const char *sni_host,
     return rc;
 }
 
-/* Stick to whichever control-plane host last answered: on networks where
- * client.earnapp.com is unreachable, retrying it first costs a timeout on
- * every single request. */
 static atomic_int g_client_prefer_front = 0;
 
-static int client_request(const char *method, const char *path,
-                          const char *body, size_t body_len,
-                          const char *content_type, http_resp_t *resp) {
-    memset(resp, 0, sizeof(*resp));
-    if (body && body_len == 0) body_len = strlen(body);
-
+/* One pass over the two control hosts (canonical + Cloudflare front). */
+static int client_attempt_hosts(const reg_route_t *route,
+                                const char *method, const char *path,
+                                const char *body, size_t body_len,
+                                const char *content_type, http_resp_t *resp) {
     if (!atomic_load(&g_client_prefer_front)) {
-        /* Attempt 1: canonical host. */
-        int rc = client_attempt(EAPP_CLIENT_HOST, EAPP_CLIENT_HOST, method, path,
-                                body, body_len, content_type, EAPP_CLIENT_HOST, resp);
+        int rc = client_attempt(route, EAPP_CLIENT_HOST, EAPP_CLIENT_HOST, method,
+                                path, body, body_len, content_type,
+                                EAPP_CLIENT_HOST, resp);
         if (rc == 0) return 0;
         http_resp_free(resp);
 
-        /* Attempt 2: Cloudflare front with the original Host header. */
-        rc = client_attempt(EAPP_CLIENT_FRONT, EAPP_CLIENT_FRONT, method, path,
-                            body, body_len, content_type, EAPP_CLIENT_HOST, resp);
+        rc = client_attempt(route, EAPP_CLIENT_FRONT, EAPP_CLIENT_FRONT, method,
+                            path, body, body_len, content_type,
+                            EAPP_CLIENT_HOST, resp);
         if (rc == 0) atomic_store(&g_client_prefer_front, 1);
         return rc;
     }
 
-    /* Front already known to work: try it first, canonical as fallback. */
-    int rc = client_attempt(EAPP_CLIENT_FRONT, EAPP_CLIENT_FRONT, method, path,
-                            body, body_len, content_type, EAPP_CLIENT_HOST, resp);
+    int rc = client_attempt(route, EAPP_CLIENT_FRONT, EAPP_CLIENT_FRONT, method,
+                            path, body, body_len, content_type,
+                            EAPP_CLIENT_HOST, resp);
     if (rc == 0) return 0;
     http_resp_free(resp);
 
-    rc = client_attempt(EAPP_CLIENT_HOST, EAPP_CLIENT_HOST, method, path,
+    rc = client_attempt(route, EAPP_CLIENT_HOST, EAPP_CLIENT_HOST, method, path,
                         body, body_len, content_type, EAPP_CLIENT_HOST, resp);
     if (rc == 0) atomic_store(&g_client_prefer_front, 0);
     return rc;
+}
+
+/* Stick to whichever control-plane host last answered: on networks where
+ * client.earnapp.com is unreachable, retrying it first costs a timeout on
+ * every single request. */
+static int client_request(const char *method, const char *path,
+                          const char *body, size_t body_len,
+                          const char *content_type, const reg_route_t *route,
+                          http_resp_t *resp) {
+    memset(resp, 0, sizeof(*resp));
+    if (body && body_len == 0) body_len = strlen(body);
+
+    int rc = client_attempt_hosts(route, method, path, body, body_len,
+                                  content_type, resp);
+    if (rc == 0 || !route || !route->host || !route->host[0]) return rc;
+
+    /* Proxy route failed on both hosts: fall back to direct so registration
+     * and link checks are never hostage to a single dead exit. */
+    http_resp_free(resp);
+    return client_attempt_hosts(NULL, method, path, body, body_len,
+                                content_type, resp);
 }
 
 /* ===== Registration Daemon ===== */
@@ -296,7 +347,7 @@ static void *reg_worker(void *arg) {
         pthread_mutex_unlock(args->mutex);
 
         char *uuid = generate_uuid();
-        if (!uuid) { sleep_ms(500); continue; }
+        if (!uuid) { reg_sleep_ms(500); continue; }
         char url[512];
 
         int ret = register_node(uuid, PROXY_HTTP, NULL, 0, url, sizeof(url));
@@ -315,7 +366,7 @@ static void *reg_worker(void *arg) {
 
         free(uuid);
 
-        sleep_ms(500 + (rand() % 1000));  /* Small delay between attempts */
+        if (reg_sleep_ms(500 + (rand() % 1000))) break;
     }
 
     return NULL;
@@ -419,7 +470,7 @@ static void *reg_parallel_worker(void *arg) {
         pthread_mutex_unlock(args->mutex);
 
         char *uuid = generate_uuid();
-        if (!uuid) { sleep_ms(500); continue; }
+        if (!uuid) { reg_sleep_ms(500); continue; }
         char url[512];
 
         int ret = register_node(uuid, PROXY_HTTP, NULL, 0, url, sizeof(url));

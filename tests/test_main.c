@@ -771,6 +771,217 @@ static void test_status_module(void) {
     CHECK(status_build_get_reply(&st, out, 10) == -1, "status truncation detected");
 }
 
+
+/* ===== Proxy validation & country policy ===== */
+
+static void test_proxy_validation(void) {
+    char out[3] = {0};
+    CHECK(proxy_validate_country("us", out) == 0 && strcmp(out, "US") == 0,
+          "country lower-case normalized");
+    CHECK(proxy_validate_country(" ID ", out) == 0 && strcmp(out, "ID") == 0,
+          "country trims whitespace");
+    CHECK(proxy_validate_country("USA", out) == -1, "country rejects 3 letters");
+    CHECK(proxy_validate_country("U1", out) == -1, "country rejects digit");
+    CHECK(proxy_validate_country("ZZ", out) == -1, "country rejects non-ISO code");
+    CHECK(proxy_validate_country("", out) == -1, "country rejects empty");
+    CHECK(proxy_validate_country(NULL, out) == -1, "country rejects NULL");
+
+    CHECK(proxy_host_valid("1.2.3.4") == 1, "host IPv4 literal");
+    CHECK(proxy_host_valid("proxy.example.com") == 1, "host hostname");
+    CHECK(proxy_host_valid("a-b.c1.net") == 1, "host hyphens/digits");
+    CHECK(proxy_host_valid("256.1.1.1") == 0, "host rejects malformed IPv4");
+    CHECK(proxy_host_valid("1.2.3") == 0, "host rejects dotted numeric");
+    CHECK(proxy_host_valid("host:80") == 0, "host rejects port suffix");
+    CHECK(proxy_host_valid("http://x") == 0, "host rejects scheme");
+    CHECK(proxy_host_valid("-bad.com") == 0, "host rejects leading hyphen");
+    CHECK(proxy_host_valid("a..b") == 0, "host rejects empty label");
+    CHECK(proxy_host_valid("") == 0, "host rejects empty");
+    CHECK(proxy_host_valid(NULL) == 0, "host rejects NULL");
+
+    CHECK(proxy_country_blocked("US") == 0, "default policy allows US");
+    CHECK(proxy_country_blocked("ID") == 1, "default policy blocks ID");
+    CHECK(proxy_set_only_country("sg") == 0, "only-country set lower-case");
+    CHECK(proxy_only_country_active() == 1, "only-country active");
+    CHECK(proxy_country_blocked("US") == 1, "only-country blocks others");
+    CHECK(proxy_country_blocked("SG") == 0, "only-country accepts match");
+    CHECK(proxy_set_only_country("id") == 0 && proxy_country_blocked("ID") == 1,
+          "default suspend list still blocks ID in allow-list mode");
+    CHECK(proxy_set_only_country("nope") == -1, "only-country rejects invalid");
+    CHECK(proxy_country_blocked("US") == 1, "invalid set preserves policy");
+    CHECK(proxy_set_only_country(NULL) == 0, "only-country clears");
+    CHECK(proxy_only_country_active() == 0, "only-country cleared");
+    CHECK(proxy_country_blocked("US") == 0, "default policy restored after clear");
+}
+
+/* ===== Proxy pool file/parse/save/ban/rank ops ===== */
+
+static int write_text_file(const char *path, const char *text) {
+    FILE *f = fopen(path, "w");
+    if (!f) return -1;
+    int ok = fputs(text, f) >= 0;
+    fclose(f);
+    return ok ? 0 : -1;
+}
+
+static int count_lines(const char *path) {
+    char *data = NULL;
+    size_t len = 0;
+    if (file_read_all(path, &data, &len) != 0) return -1;
+    int lines = 0;
+    for (size_t i = 0; i < len; i++)
+        if (data[i] == '\n') lines++;
+    free(data);
+    return lines;
+}
+
+static void test_proxy_pool_ops(void) {
+    char saved_cwd[512];
+    if (!getcwd(saved_cwd, sizeof(saved_cwd))) { CHECK(0, "getcwd failed"); return; }
+    char tmpl[] = "tests/tmp_proxy_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL, "mkdtemp for proxy pool tests");
+    if (!dir) return;
+    if (chdir(dir) != 0) { CHECK(0, "chdir temp dir"); return; }
+
+    CHECK(write_text_file("pool.txt",
+        "# comment line\n"
+        "\n"
+        "http://1.2.3.4:8080\n"
+        "socks5://proxy.example.com:1080\n"
+        "socks4://5.6.7.8:1080\n"
+        "http://user:pass@9.9.9.9:3128\n"
+        "http://10.0.0.1:0\n"
+        "http://10.0.0.2:99999\n"
+        "http://bad host:80\n"
+        "http://1.2.3.4:notaport\n"
+        "198.51.100.7:8888\n") == 0, "write pool fixture");
+    CHECK(write_text_file("proxies_banned.txt", "198.51.100.7:8888\n") == 0,
+          "write ban fixture");
+
+    proxy_pool_t pool = {0};
+    int n = proxy_pool_load("pool.txt", &pool);
+    CHECK(n == 3 && pool.count == 3, "pool load keeps only valid 3 entries (got %d)", n);
+    int saw_http = 0, saw_socks5 = 0, saw_default = 0;
+    for (size_t i = 0; i < pool.count; i++) {
+        proxy_t *p = &pool.proxies[i];
+        if (strcmp(p->host, "1.2.3.4") == 0 && p->port == 8080) saw_http = (p->type == PROXY_HTTP);
+        if (strcmp(p->host, "proxy.example.com") == 0 && p->port == 1080) saw_socks5 = (p->type == PROXY_SOCKS5);
+        if (strcmp(p->host, "198.51.100.7") == 0 && p->port == 8888) {
+            saw_default = (p->type == PROXY_HTTP && p->banned == 1 && p->alive == 0);
+        }
+    }
+    CHECK(saw_http, "http proxy parsed");
+    CHECK(saw_socks5, "socks5 proxy parsed with scheme");
+    CHECK(saw_default, "bare host:port parsed as http and banned from file");
+    CHECK(proxy_pool_is_banned("198.51.100.7", 8888) == 1, "ban file lookup true");
+    CHECK(proxy_pool_is_banned("1.2.3.4", 8080) == 0, "ban file lookup false");
+
+    CHECK(proxy_pool_add(&pool, PROXY_HTTP, "bad host", 80) == -1, "pool add rejects bad host");
+    CHECK(proxy_pool_add(&pool, PROXY_HTTP, "1.2.3.4", 0) == -1, "pool add rejects port 0");
+    CHECK(pool.count == 3, "rejected adds leave pool count");
+
+    int saved = proxy_pool_save("out.txt", &pool);
+    CHECK(saved == 2, "pool save writes only alive non-banned (got %d)", saved);
+    proxy_pool_t reload = {0};
+    CHECK(proxy_pool_load("out.txt", &reload) == 2, "saved pool reloads 2 entries");
+    proxy_pool_free(&reload);
+
+    proxy_pool_ban(&pool, "1.2.3.4", 8080);
+    CHECK(proxy_pool_is_banned("1.2.3.4", 8080) == 1, "ban persists new proxy");
+    proxy_pool_ban(&pool, "1.2.3.4", 8080);
+    CHECK(count_lines("proxies_banned.txt") == 2, "re-ban does not duplicate entry");
+    proxy_pool_free(&pool);
+
+    /* Rank + keep_max actually trims the pool */
+    proxy_pool_t ranked = {0};
+    CHECK(proxy_pool_add(&ranked, PROXY_HTTP, "10.1.1.1", 80) == 0, "rank add a");
+    CHECK(proxy_pool_add(&ranked, PROXY_HTTP, "10.1.1.2", 80) == 0, "rank add b");
+    CHECK(proxy_pool_add(&ranked, PROXY_HTTP, "10.1.1.3", 80) == 0, "rank add c");
+    ranked.proxies[0].latency = 50;
+    ranked.proxies[1].latency = 10;
+    ranked.proxies[2].latency = 30;
+    unlink("proxies_banned.txt");
+    int kept = proxy_pool_rank_and_save(&ranked, 1);
+    int alive = 0;
+    for (size_t i = 0; i < ranked.count; i++)
+        if (ranked.proxies[i].alive) alive++;
+    CHECK(kept == 1 && alive == 1, "rank keep_max=1 keeps one alive (kept=%d alive=%d)", kept, alive);
+    CHECK(strcmp(ranked.proxies[0].host, "10.1.1.2") == 0, "rank keeps lowest latency");
+    proxy_pool_t top = {0};
+    CHECK(proxy_pool_load("proxies.txt", &top) == 1, "rank saved only kept proxy");
+    proxy_pool_free(&top);
+    proxy_pool_free(&ranked);
+
+    if (chdir(saved_cwd) != 0) CHECK(0, "restore cwd");
+    unlink("pool.txt");
+    unlink("out.txt");
+    unlink("proxies.txt");
+    unlink("proxies_banned.txt");
+    unlink(saved_cwd); /* harmless failure: saved_cwd is not inside temp dir */
+    {
+        char pathbuf[600];
+        snprintf(pathbuf, sizeof(pathbuf), "%s/pool.txt", dir); unlink(pathbuf);
+        snprintf(pathbuf, sizeof(pathbuf), "%s/out.txt", dir); unlink(pathbuf);
+        snprintf(pathbuf, sizeof(pathbuf), "%s/proxies.txt", dir); unlink(pathbuf);
+        snprintf(pathbuf, sizeof(pathbuf), "%s/proxies_banned.txt", dir); unlink(pathbuf);
+    }
+    rmdir(dir);
+}
+
+/* ===== File helpers, registry, cloud-config decode ===== */
+
+static void test_files_registry_config(void) {
+    CHECK(file_write_all("tests/tmp_file_ops.txt", "one\ntwo\n", 8) == 0, "file_write_all writes");
+    char *data = NULL;
+    size_t len = 0;
+    CHECK(file_read_all("tests/tmp_file_ops.txt", &data, &len) == 0, "file_read_all reads");
+    CHECK(len == 8 && data && memcmp(data, "one\ntwo\n", 8) == 0, "file contents roundtrip");
+    free(data);
+    CHECK(file_append_line("tests/tmp_file_ops.txt", "three") == 0, "file_append_line");
+    CHECK(file_append_line("tests/tmp_file_ops.txt", "four") == 0, "file_append_line second");
+    data = NULL; len = 0;
+    CHECK(file_read_all("tests/tmp_file_ops.txt", &data, &len) == 0, "read after append");
+    CHECK(data && strcmp(data, "one\ntwo\nthree\nfour\n") == 0, "append preserves lines");
+    free(data);
+    CHECK(file_read_all("tests/tmp_missing_file_xyz.txt", &data, &len) != 0 && data == NULL,
+          "file_read_all fails on missing file");
+    unlink("tests/tmp_file_ops.txt");
+
+    node_registry_t reg = {0};
+    CHECK(registry_add(&reg, "sdk-node-a") == 0, "registry_add first");
+    CHECK(registry_add(&reg, "sdk-node-a") == 0 && reg.count == 1, "registry_add dedupes");
+    CHECK(registry_add(&reg, "sdk-node-b") == 0 && reg.count == 2, "registry_add second");
+    CHECK(registry_add(&reg, "") == -1, "registry_add rejects empty");
+    CHECK(registry_save("tests/tmp_nodes.txt", &reg) == 0, "registry_save");
+    registry_free(&reg);
+    node_registry_t loaded = {0};
+    CHECK(registry_load("tests/tmp_nodes.txt", &loaded) == 0 && loaded.count == 2,
+          "registry_load reloads two");
+    CHECK(loaded.count == 2 && strcmp(loaded.nodes[0].uuid, "sdk-node-a") == 0 &&
+          strcmp(loaded.nodes[1].uuid, "sdk-node-b") == 0, "registry preserves order");
+    registry_free(&loaded);
+    unlink("tests/tmp_nodes.txt");
+    node_registry_t missing = {0};
+    CHECK(registry_load("tests/tmp_missing_nodes.txt", &missing) == 0 && missing.count == 0,
+          "registry_load missing file is empty success");
+    registry_free(&missing);
+
+    char *dec = config_decode_cloud("sbG8aGV=");
+    CHECK(dec != NULL && strcmp(dec, "hello") == 0, "cloud decode simple shift");
+    free(dec);
+    dec = config_decode_cloud("hIjoxfQeyJ==");
+    CHECK(dec != NULL && strcmp(dec, "{\"a\":1}") == 0, "cloud decode JSON shift");
+    free(dec);
+    dec = config_decode_cloud("sbG8\naG V=");
+    CHECK(dec != NULL && strcmp(dec, "hello") == 0, "cloud decode strips whitespace");
+    free(dec);
+    CHECK(config_decode_cloud("") == NULL, "cloud decode rejects empty");
+    CHECK(config_decode_cloud(NULL) == NULL, "cloud decode rejects NULL");
+    CHECK(config_decode_cloud("!!!!") == NULL, "cloud decode rejects bad alphabet");
+    CHECK(config_decode_cloud("sbG8aGV") == NULL, "cloud decode rejects non-multiple-of-4");
+    CHECK(config_decode_cloud("====") == NULL, "cloud decode rejects all padding");
+}
+
 int main(void) {
     test_buffers();
     test_json();
@@ -780,6 +991,9 @@ int main(void) {
     test_tls_read_until_boundary();
     test_websocket();
     test_status_module();
+    test_proxy_validation();
+    test_proxy_pool_ops();
+    test_files_registry_config();
 
     printf("tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

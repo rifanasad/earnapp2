@@ -249,11 +249,16 @@ int socks5_handshake(int sock, const char *host, uint16_t port, int timeout_sec)
 int http_connect_handshake(int sock, const char *host, uint16_t port, int timeout_sec);
 
 /* ===== Country policy ===== */
-void proxy_set_only_country(const char *cc);   /* allow-list, e.g. "US" */
+/* Normalise/validate ISO 3166-1 alpha-2 code into out[3]; 0 ok, -1 invalid. */
+int  proxy_validate_country(const char *cc, char out[3]);
+/* Allow-list a single country. Returns 0 on success (NULL/"" clears), -1 invalid. */
+int  proxy_set_only_country(const char *cc);
 int  proxy_only_country_active(void);
 int  proxy_country_blocked(const char *cc);    /* EarnApp suspended/restricted regions */
 
 /* ===== Proxy pool ===== */
+/* Plain hostname or IPv4 literal with no scheme/credentials/control chars. */
+int  proxy_host_valid(const char *host);
 int  proxy_pool_add(proxy_pool_t *pool, proxy_type_t type, const char *host, uint16_t port);
 int  proxy_pool_load(const char *path, proxy_pool_t *pool);
 int  proxy_pool_save(const char *path, const proxy_pool_t *pool);
@@ -386,6 +391,12 @@ typedef struct worker {
     char cid[EAPP_MAX_CID];
     atomic_int tunnels;        /* active agent-tunnel sessions */
     atomic_int active_streams; /* live data-plane streams for status reports */
+
+    /* Control-plane redirect target (empty = default EAPP_TLS_HOST). */
+    char control_host[EAPP_MAX_HOSTNAME];
+    uint16_t control_port;
+    uint64_t cooldown_until_ms; /* tunnel_init_decline cooldown deadline */
+    int worker_id;              /* index for startup stagger */
 
     tls_ctx_t *tls_ctx;
     tls_conn_t *ws_conn;
