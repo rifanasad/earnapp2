@@ -1043,6 +1043,7 @@ done:
 
 typedef struct {
     tun_t *a;
+    mail_item_t *reply; /* preallocated so every started lookup replies */
     int is_call;
     long long cookie;
     int has_domain;
@@ -1205,19 +1206,14 @@ static void *tun_dns_thread(void *arg) {
                 built = 1;
         }
         if (built) {
-            mail_item_t *m = calloc(1, sizeof(*m));
-            if (m) {
-                m->kind = MAIL_DNS_REPLY;
-                m->is_call = req->is_call;
-                snprintf(m->cmd, sizeof(m->cmd), "dns");
-                m->cookie = req->cookie;
-                m->dns_json = strdup(b.data ? b.data : "{\"err\":\"DNS failed\"}");
-                if (m->dns_json) tun_post_mail(a, m);
-                else free(m);
-            }
+            req->reply->dns_json =
+                strdup(b.data ? b.data : "{\"err\":\"DNS failed\"}");
+            /* A failed strdup leaves dns_json NULL; drain_mail still sends a
+             * fallback error reply and clears dns_inflight in that case. */
         }
         buf_free(&b);
     }
+    tun_post_mail(a, req->reply);
     free(req);
     tun_release(a);
     return NULL;
@@ -1229,14 +1225,21 @@ static void handle_dns(tun_t *a, int is_call, long long cookie, json_value_t *ms
         return;
     }
     dns_req_t *req = calloc(1, sizeof(*req));
-    if (!req) {
+    mail_item_t *reply = req ? calloc(1, sizeof(*reply)) : NULL;
+    if (!req || !reply) {
+        free(req);
+        free(reply);
         send_result(a, is_call, "dns", cookie, "{\"err\":\"DNS failed\"}");
         return;
     }
     req->a = a;
-    tun_retain(a);
+    req->reply = reply;
     req->is_call = is_call;
     req->cookie = cookie;
+    reply->kind = MAIL_DNS_REPLY;
+    reply->is_call = is_call;
+    snprintf(reply->cmd, sizeof(reply->cmd), "dns");
+    reply->cookie = cookie;
     if (msg) {
         const char *domain = json_get_string(msg, "domain");
         if (domain) {
@@ -1254,6 +1257,7 @@ static void handle_dns(tun_t *a, int is_call, long long cookie, json_value_t *ms
         req->get_servers = json_get_bool(msg, "get_servers");
     }
     a->dns_inflight++;
+    tun_retain(a);
     pthread_t t;
     pthread_attr_t at;
     pthread_attr_init(&at);
@@ -1263,8 +1267,9 @@ static void handle_dns(tun_t *a, int is_call, long long cookie, json_value_t *ms
         pthread_attr_destroy(&at);
         a->dns_inflight--;
         free(req);
-        tun_release(a);
+        mail_free(reply);
         send_result(a, is_call, "dns", cookie, "{\"err\":\"DNS failed\"}");
+        tun_release(a);
         return;
     }
     pthread_attr_destroy(&at);
@@ -1848,6 +1853,7 @@ static void process_mail_opened(tun_t *a, mail_item_t *m) {
 
     int vfd = 0;
     if (resolve_stream_vfd(a, requested_vfd, &vfd) != 0) {
+        if (use_ack && requested_vfd > 0) stream_send_fin(a, requested_vfd);
         send_result(a, m->is_call, "tun", m->cookie,
                     "{\"err\":\"too many streams\"}");
         return;
@@ -1925,8 +1931,8 @@ static void drain_mail(tun_t *a) {
         case MAIL_OPEN_FAILED: process_mail_failed(a, m); break;
         case MAIL_DNS_REPLY:
             if (a->dns_inflight > 0) a->dns_inflight--;
-            if (m->dns_json)
-                send_result(a, m->is_call, "dns", m->cookie, m->dns_json);
+            send_result(a, m->is_call, "dns", m->cookie,
+                        m->dns_json ? m->dns_json : "{\"err\":\"DNS failed\"}");
             break;
         default: break;
         }
@@ -1937,7 +1943,7 @@ static void drain_mail(tun_t *a) {
 /* ===== Agent tunnel session thread ===== */
 
 static void tun_account_failure(worker_t *w, int direct) {
-    if (direct) return;
+    if (direct || daemon_shutting_down()) return;
     int fails = atomic_fetch_add(&w->tunnel_fails, 1) + 1;
     if (fails >= 5) {
         int rotated = proxy_rotate_for_tunnel(w);
@@ -2206,6 +2212,10 @@ cleanup:
     {
         mail_item_t *m;
         while ((m = tun_take_mail(a)) != NULL) mail_free(m);
+    }
+    if (a->conn && !a->ws_dead) {
+        static const unsigned char close_1000[2] = { 0x03, 0xe8 };
+        (void)ws_send_frame(a->conn, 0x8, close_1000, sizeof(close_1000));
     }
     if (a->conn) { tls_close(a->conn); a->conn = NULL; }
     if (a->ctx) { tls_ctx_free(a->ctx); a->ctx = NULL; }

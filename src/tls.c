@@ -27,24 +27,27 @@
 /* ===== Low-level socket helpers ===== */
 
 /* Wait for events on fd up to timeout_ms. Returns 1 ready, 0 timeout, -1 error
- * (EINTR is handled internally by recomputing the remaining time). */
+ * (EINTR is handled internally by recomputing the remaining time). Polls in
+ * short slices so a daemon shutdown aborts long network waits promptly. */
 static int wait_fd(int fd, short events, int timeout_ms) {
     if (fd < 0) return -1;
     uint64_t deadline = time_ms() + (timeout_ms > 0 ? (uint64_t)timeout_ms : 0);
     for (;;) {
-        int remain = -1;
+        if (daemon_shutting_down()) { errno = ESHUTDOWN; return -1; }
+        int slice = 250;
         if (timeout_ms > 0) {
             uint64_t now = time_ms();
             if (now >= deadline) return 0;
-            remain = (int)(deadline - now);
+            uint64_t remain = deadline - now;
+            if (remain < (uint64_t)slice) slice = (int)remain;
         }
         struct pollfd pfd = { .fd = fd, .events = events };
-        int pr = poll(&pfd, 1, remain);
+        int pr = poll(&pfd, 1, slice);
         if (pr > 0) {
             if (pfd.revents & (events | POLLHUP | POLLERR)) return 1;
             return 0;
         }
-        if (pr == 0) return 0;
+        if (pr == 0) continue;
         if (errno == EINTR) continue;
         return -1;
     }
@@ -106,6 +109,7 @@ int tcp_connect_host(const char *host, uint16_t port, int timeout_sec) {
     int sock = -1;
 
     for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        if (daemon_shutting_down()) break;
         uint64_t now = time_ms();
         if (now >= deadline) break;
         int remain_ms = (int)(deadline - now);
@@ -302,6 +306,7 @@ int tls_read_until(tls_conn_t *conn, buf_t *buf, const char *marker, size_t max_
     size_t marker_len = strlen(marker);
     char tmp[1024];
     uint64_t deadline = time_ms() + 15000ULL;
+    int pending_spins = 0;
 
     for (;;) {
         if (buf->len >= marker_len) {
@@ -316,20 +321,26 @@ int tls_read_until(tls_conn_t *conn, buf_t *buf, const char *marker, size_t max_
         int ret = tls_read(conn, tmp, sizeof(tmp));
         if (ret > 0) {
             if (buf_append(buf, tmp, (size_t)ret) != 0) return -1;
+            pending_spins = 0;
             continue;
         }
         if (ret < 0) return -1;
 
-        /* ret == 0: WANT_READ. Wait for readability or deadline. */
-        if (SSL_pending(conn->ssl) <= 0) {
-            uint64_t now = time_ms();
-            if (now >= deadline) return -1;
-            int pr = wait_fd(conn->sock, POLLIN, (int)(deadline - now));
-            if (pr == 0) return -1;
-            if (pr < 0) {
-                if (errno == EINTR) continue;
-                return -1;
-            }
+        /* ret == 0: WANT_READ. OpenSSL may still report buffered plaintext
+         * (e.g. WANT_WRITE during a key update), so retry a bounded number of
+         * times before sleeping; never spin past the deadline. */
+        uint64_t now = time_ms();
+        if (SSL_pending(conn->ssl) > 0 && pending_spins < 4) {
+            pending_spins++;
+            if (now < deadline) continue;
+        }
+        pending_spins = 0;
+        if (now >= deadline) return -1;
+        int pr = wait_fd(conn->sock, POLLIN, (int)(deadline - now));
+        if (pr == 0) return -1;
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return -1;
         }
     }
 }
@@ -531,6 +542,7 @@ int http_request(tls_conn_t *conn, const char *method, const char *path,
     char buf[4096];
     uint64_t deadline = time_ms() + (uint64_t)HTTP_READ_TIMEOUT_S * 1000ULL;
     int complete = 0, timed_out = 0, read_err = 0;
+    int pending_spins = 0;
     for (;;) {
         int ret = tls_read(conn, buf, sizeof(buf));
         if (ret > 0) {
@@ -542,6 +554,7 @@ int http_request(tls_conn_t *conn, const char *method, const char *path,
                 read_err = 1;
                 break;
             }
+            pending_spins = 0;
             char *he = memmem(resp_buf.data, resp_buf.len, "\r\n\r\n", 4);
             if (he) {
                 size_t hlen = (size_t)(he - resp_buf.data) + 4;
@@ -560,8 +573,12 @@ int http_request(tls_conn_t *conn, const char *method, const char *path,
             continue;
         }
         if (ret < 0) break; /* EOF or fatal error: validate framing below */
-        if (SSL_pending(conn->ssl) > 0) continue;
         uint64_t now = time_ms();
+        if (SSL_pending(conn->ssl) > 0 && pending_spins < 4) {
+            pending_spins++;
+            if (now < deadline) continue;
+        }
+        pending_spins = 0;
         if (now >= deadline) { timed_out = 1; break; }
         int pr = wait_fd(conn->sock, POLLIN, (int)(deadline - now));
         if (pr == 0) { timed_out = 1; break; }

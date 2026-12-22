@@ -985,6 +985,11 @@ static int json_stringify_str(const char *s, buf_t *buf) {
     return buf_append_str(buf, "\"");
 }
 
+int json_append_string(buf_t *buf, const char *s) {
+    if (!buf || !s) return -1;
+    return json_stringify_str(s, buf);
+}
+
 static int json_stringify_val(json_value_t *v, buf_t *buf, int depth);
 
 static int json_stringify_obj(json_value_t *v, buf_t *buf, int depth) {

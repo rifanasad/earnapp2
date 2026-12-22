@@ -10,10 +10,14 @@ SRC := $(wildcard src/*.c)
 OBJ := $(SRC:src/%.c=obj/%.o)
 BIN := earnappd
 
-TEST_SRC := $(wildcard tests/*.c)
+TEST_SRC := tests/test_main.c tests/mock_server.c
 TEST_OBJ := $(TEST_SRC:tests/%.c=tests/obj/%.o)
 TEST_BIN := tests/run_tests
 TEST_DEPS := obj/common.o obj/tls.o obj/ws.o obj/net.o obj/util.o obj/status.o obj/proxy.o obj/registry.o obj/config.o
+
+TUNNEL_TEST_BIN := tests/run_tunnel_tests
+TUNNEL_TEST_OBJ := tests/obj/test_tunnel.o tests/obj/mock_server.o
+TUNNEL_TEST_DEPS := obj/tunnel.o obj/common.o obj/tls.o obj/ws.o obj/net.o obj/util.o obj/status.o
 
 all: $(BIN)
 
@@ -36,14 +40,18 @@ tests/obj:
 $(TEST_BIN): $(TEST_OBJ) $(TEST_DEPS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-test: $(TEST_BIN)
+$(TUNNEL_TEST_BIN): $(TUNNEL_TEST_OBJ) $(TUNNEL_TEST_DEPS)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+test: $(TEST_BIN) $(TUNNEL_TEST_BIN)
 	./$(TEST_BIN)
+	./$(TUNNEL_TEST_BIN)
 
 install: $(BIN)
 	install -m 755 $(BIN) /usr/local/bin/$(BIN)
 	@echo "Installed /usr/local/bin/$(BIN)"
 
 clean:
-	rm -rf obj tests/obj $(BIN) $(TEST_BIN)
+	rm -rf obj tests/obj $(BIN) $(TEST_BIN) $(TUNNEL_TEST_BIN)
 
 .PHONY: all clean install test

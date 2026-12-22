@@ -93,6 +93,26 @@ static void rebuild_alive_locked(void) {
     __atomic_store_n(&g_alive_count, n, __ATOMIC_RELEASE);
 }
 
+/* Caller must hold g_proxy_list_mutex. Grow the in-use bitmap to match the
+ * pool's current count (zero-initialising the new tail). */
+static void ensure_proxy_slots_locked(void) {
+    if (!g_proxy_pool || g_proxy_pool->count <= g_proxy_slots_cap) return;
+    unsigned char *ni = realloc(g_proxy_in_use, g_proxy_pool->count);
+    if (!ni) return;
+    memset(ni + g_proxy_slots_cap, 0, g_proxy_pool->count - g_proxy_slots_cap);
+    g_proxy_in_use = ni;
+    g_proxy_slots_cap = g_proxy_pool->count;
+}
+
+/* Clear the global pool pointer under lock once workers have stopped, so a
+ * detached tunnel thread finishing a failure rotation cannot touch the pool
+ * after main frees it. */
+static void detach_proxy_pool(void) {
+    pthread_mutex_lock(&g_proxy_list_mutex);
+    g_proxy_pool = NULL;
+    pthread_mutex_unlock(&g_proxy_list_mutex);
+}
+
 static void sd_notify(const char *text) {
     const char *sock_path = getenv("NOTIFY_SOCKET");
     if (!sock_path || !sock_path[0]) return;
@@ -116,9 +136,13 @@ static size_t g_assign_cursor = 0;
  * Route fields on worker_t are guarded by w->conn_lock (also read by tunnel.c);
  * lock order is g_proxy_list_mutex -> w->conn_lock. */
 static int assign_worker(worker_t *w, int rotate) {
-    if (!g_proxy_pool || !w) return -1;
+    if (!w) return -1;
 
     pthread_mutex_lock(&g_proxy_list_mutex);
+    if (!g_proxy_pool) {
+        pthread_mutex_unlock(&g_proxy_list_mutex);
+        return -1;
+    }
     pthread_mutex_lock(&w->conn_lock);
     size_t old_pi = w->proxy_pool_idx;
     size_t count = g_proxy_pool->count;
@@ -175,7 +199,7 @@ int proxy_assign_worker(worker_t *w) { return assign_worker(w, 0); }
 
 /* Called by tunnel.c after repeated agent-tunnel failures. All policy here. */
 int proxy_rotate_for_tunnel(worker_t *w) {
-    if (!w || w->direct || !g_proxy_pool) return 0;
+    if (!w || w->direct || daemon_shutting_down()) return 0;
     pthread_mutex_lock(&w->conn_lock);
     size_t before = w->proxy_pool_idx;
     pthread_mutex_unlock(&w->conn_lock);
@@ -316,14 +340,25 @@ static int worker_send_text(worker_t *w, const char *text, size_t len) {
     return 0;
 }
 
+/* Bounded by buf memory; caller owns returned buffer via buf_free. */
 static int send_ipc_result(worker_t *w, const char *cmd, long cookie,
                            const char *msg_json) {
-    char buf[4096];
-    int len = snprintf(buf, sizeof(buf),
-        "{\"type\":\"ipc_result\",\"cmd\":\"%s\",\"cookie\":%ld,\"msg\":%s}",
-        cmd, cookie, msg_json ? msg_json : "null");
-    if (len <= 0 || len >= (int)sizeof(buf)) return -1;
-    return worker_send_text(w, buf, (size_t)len);
+    buf_t b;
+    if (buf_init(&b, 256) != 0) return -1;
+    char tail[96];
+    int ok = 0;
+    if (buf_append_str(&b, "{\"type\":\"ipc_result\",\"cmd\":") == 0 &&
+        json_append_string(&b, cmd ? cmd : "") == 0) {
+        int n = snprintf(tail, sizeof(tail), ",\"cookie\":%ld,\"msg\":", cookie);
+        if (n > 0 && (size_t)n < sizeof(tail) &&
+            buf_append(&b, tail, (size_t)n) == 0 &&
+            buf_append_str(&b, msg_json ? msg_json : "null") == 0 &&
+            buf_append_str(&b, "}") == 0)
+            ok = 1;
+    }
+    int rc = ok ? worker_send_text(w, b.data, b.len) : -1;
+    buf_free(&b);
+    return rc;
 }
 
 /* Mirrors Rust parse_redirect_target(). Returns 1 and fills host/port. */
@@ -881,6 +916,10 @@ static void *proxy_maintainer(void *arg) {
                     if (cand.count > cap) cand.count = cap;
                     proxy_pool_test_all(&cand, 160, 8, 0);
                     proxy_pool_filter_countries(&cand);
+                    if (daemon_shutting_down()) {
+                        proxy_pool_free(&cand);
+                        break;
+                    }
                     pthread_mutex_lock(&g_proxy_list_mutex);
                     int merged = 0;
                     for (size_t i = 0; i < cand.count && merged < 600; i++) {
@@ -904,6 +943,8 @@ static void *proxy_maintainer(void *arg) {
                         if (proxy_pool_add(g_proxy_pool, cp->type, cp->host, cp->port) == 0)
                             merged++;
                     }
+                    ensure_proxy_slots_locked();
+                    rebuild_alive_locked();
                     pthread_mutex_unlock(&g_proxy_list_mutex);
                     if (merged) log_info("Proxy self-refill: +%d validated", merged);
                 }
@@ -915,6 +956,10 @@ static void *proxy_maintainer(void *arg) {
         memset(&fresh, 0, sizeof(fresh));
         if (proxy_pool_load(EAPP_PROXY_FILE, &fresh) > 0) {
             proxy_pool_filter_countries(&fresh);
+            if (daemon_shutting_down()) {
+                proxy_pool_free(&fresh);
+                break;
+            }
             pthread_mutex_lock(&g_proxy_list_mutex);
             for (size_t i = 0; i < fresh.count; i++) {
                 proxy_t *fp = &fresh.proxies[i];
@@ -935,15 +980,7 @@ static void *proxy_maintainer(void *arg) {
                     }
                 }
             }
-            if (g_proxy_pool->count > g_proxy_slots_cap) {
-                unsigned char *ni = realloc(g_proxy_in_use, g_proxy_pool->count);
-                if (ni) {
-                    memset(ni + g_proxy_slots_cap, 0,
-                           g_proxy_pool->count - g_proxy_slots_cap);
-                    g_proxy_in_use = ni;
-                    g_proxy_slots_cap = g_proxy_pool->count;
-                }
-            }
+            ensure_proxy_slots_locked();
             rebuild_alive_locked();
             pthread_mutex_unlock(&g_proxy_list_mutex);
         }
@@ -968,6 +1005,10 @@ static void *proxy_maintainer(void *arg) {
             pthread_mutex_unlock(&g_proxy_list_mutex);
             if (probe.count > 0) {
                 proxy_pool_test_all(&probe, 48, 8, 0);
+                if (daemon_shutting_down()) {
+                    proxy_pool_free(&probe);
+                    break;
+                }
                 pthread_mutex_lock(&g_proxy_list_mutex);
                 for (size_t i = 0; i < probe.count; i++) {
                     if (probe.proxies[i].alive) continue;
@@ -1018,6 +1059,7 @@ int workers_run(node_registry_t *reg, proxy_pool_t *pool, int direct) {
     g_workers = calloc(reg->count, sizeof(worker_t));
     if (!g_workers) {
         log_error("Out of memory allocating %zu workers", reg->count);
+        detach_proxy_pool();
         return 1;
     }
 
@@ -1071,6 +1113,7 @@ int workers_run(node_registry_t *reg, proxy_pool_t *pool, int direct) {
     log_info("Node link check: %d linked, %d unlinked (skipped), %d unknown",
              n_linked, n_unlinked, n_unknown);
     if (wi == 0) {
+        detach_proxy_pool();
         if (daemon_shutting_down()) return 0;
         log_error("No linked active nodes to run");
         return 1;
@@ -1099,5 +1142,8 @@ int workers_run(node_registry_t *reg, proxy_pool_t *pool, int direct) {
         pthread_join(g_workers[i].thread, NULL);
     if (supervisor_started) pthread_join(supervisor_thread, NULL);
     if (maintainer_started) pthread_join(maintainer_thread, NULL);
+    /* Detached tunnel threads may still be winding down; clear the global
+     * pointer under the lock before main frees the pool. */
+    detach_proxy_pool();
     return 0;
 }

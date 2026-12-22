@@ -13,6 +13,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <poll.h>
 #include <fcntl.h>
 #include <errno.h>
 #include <regex.h>
@@ -21,6 +22,38 @@
 #include <openssl/sha.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
+
+/* ===== Shutdown-aware waiting ===== */
+
+/* Sleep up to ms in short slices; returns 1 when the daemon is stopping so
+ * long pool maintenance walks can bail out promptly. */
+static int proxy_sleep_ms(uint64_t ms) {
+    uint64_t deadline = time_ms() + ms;
+    for (;;) {
+        if (daemon_shutting_down()) return 1;
+        uint64_t now = time_ms();
+        if (now >= deadline) return 0;
+        uint64_t left = deadline - now;
+        sleep_ms((long)(left > 100 ? 100 : left));
+    }
+}
+
+/* Wait for socket readiness until an absolute deadline, polling in short
+ * slices and aborting on shutdown. Returns 1 ready, 0 timeout, -1 error. */
+static int proxy_wait_fd(int sock, short events, uint64_t deadline) {
+    for (;;) {
+        if (daemon_shutting_down()) return -1;
+        uint64_t now = time_ms();
+        if (now >= deadline) return 0;
+        uint64_t remain = deadline - now;
+        struct pollfd pfd = { .fd = sock, .events = events };
+        int pr = poll(&pfd, 1, remain > 250 ? 250 : (int)remain);
+        if (pr > 0) return 1;
+        if (pr == 0) continue;
+        if (errno == EINTR) continue;
+        return -1;
+    }
+}
 
 /* ===== Shared validation ===== */
 
@@ -128,6 +161,7 @@ typedef struct {
 } fetch_args_t;
 
 static int fetch_single_source(const char *url, proxy_type_t type, proxy_pool_t *pool, pthread_mutex_t *mutex) {
+    if (daemon_shutting_down()) return 0;
     /* Parse URL */
     char host[256];
     char path[512] = "/";
@@ -261,50 +295,7 @@ static int http_get_body(const char *url, buf_t *out) {
     int ret = http_request(conn, "GET", path, host, NULL, NULL, 0, NULL, &resp);
     int ok = -1;
     if (ret == 0 && resp.status_code == 200 && resp.body.len > 0) {
-        /* Decode HTTP chunked transfer-encoding before anything else. hproxy
-         * replies chunked (no Content-Length), so the raw body starts with a
-         * hex chunk size like "14839\r\n" which breaks gzip/JSON parsing. */
-        char hdr[8192];
-        size_t hn = resp.headers.len < sizeof(hdr) - 1 ? resp.headers.len : sizeof(hdr) - 1;
-        if (hn) memcpy(hdr, resp.headers.data, hn);
-        hdr[hn] = '\0';
-        int chunked = 0;
-        for (char *q = hdr; *q; q++) {
-            if (strncasecmp(q, "transfer-encoding:", 18) == 0) {
-                char *e = strchr(q, '\n');
-                size_t ll = e ? (size_t)(e - q) : strlen(q);
-                if (ll < 255) {
-                    char line[256];
-                    snprintf(line, sizeof(line), "%.*s", (int)ll, q);
-                    if (strcasestr(line, "chunked")) chunked = 1;
-                }
-                break;
-            }
-        }
-        if (chunked) {
-            buf_t dec;
-            if (buf_init(&dec, 65536) == 0) {
-                const char *s = resp.body.data;
-                const char *end = s + resp.body.len;
-                int chunks = 0;
-                while (s < end) {
-                    char *ep = NULL;
-                    long sz = strtol(s, &ep, 16);
-                    if (ep == s || sz < 0) break;
-                    s = ep;
-                    while (s < end && (*s == '\r' || *s == '\n')) s++;
-                    if (sz == 0) break;
-                    if (s + sz > end) sz = (long)(end - s);
-                    buf_append(&dec, s, (size_t)sz);
-                    chunks++;
-                    s += sz;
-                    while (s < end && (*s == '\r' || *s == '\n')) s++;
-                }
-                buf_free(&resp.body);
-                resp.body = dec;
-                log_info("API %s: dechunked %d chunks -> %zu bytes", host, chunks, resp.body.len);
-            }
-        }
+        /* http_request already de-chunks Transfer-Encoding: chunked bodies. */
         const unsigned char *bd = (const unsigned char *)resp.body.data;
         if (resp.body.len >= 2 && bd[0] == 0x1f && bd[1] == 0x8b) {
             /* gzip-compressed body (hproxy sends gzip): inflate into out,
@@ -522,6 +513,7 @@ static int api_add_items(proxy_pool_t *pool, pthread_mutex_t *mutex,
 
 static int fetch_api_source(const char *url, api_kind_t kind,
                             proxy_pool_t *pool, pthread_mutex_t *mutex) {
+    if (daemon_shutting_down()) return 0;
     buf_t body;
     if (buf_init(&body, 1 << 20) != 0) return 0;
 
@@ -564,9 +556,11 @@ static int fetch_api_source(const char *url, api_kind_t kind,
 int proxy_pool_fetch_api_sources(proxy_pool_t *pool) {
     pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
     int total = 0;
-    for (size_t i = 0; proxy_api_sources[i].url; i++)
+    for (size_t i = 0; proxy_api_sources[i].url; i++) {
+        if (daemon_shutting_down()) break;
         total += fetch_api_source(proxy_api_sources[i].url, proxy_api_sources[i].kind,
                                   pool, &mutex);
+    }
     pthread_mutex_destroy(&mutex);
     log_info("Fetched %d candidates from %zu JSON API sources", total,
              sizeof(proxy_api_sources) / sizeof(proxy_api_sources[0]) - 1);
@@ -577,6 +571,7 @@ static void *fetch_worker(void *arg) {
     fetch_args_t *args = (fetch_args_t*)arg;
     int added = 0;
     for (size_t i = args->start; i < args->total; i += args->stride) {
+        if (daemon_shutting_down()) break;
         const char *url = proxy_sources[i];
         proxy_type_t type = (strstr(url, "socks5") != NULL) ? PROXY_SOCKS5 : PROXY_HTTP;
         added += fetch_single_source(url, type, args->pool, args->mutex);
@@ -588,6 +583,7 @@ static void *fetch_worker(void *arg) {
 }
 
 int proxy_pool_fetch_sources(proxy_pool_t *pool) {
+    if (daemon_shutting_down()) return 0;
     size_t source_count = 0;
     while (proxy_sources[source_count]) source_count++;
     if (source_count == 0) return 0;
@@ -610,6 +606,7 @@ int proxy_pool_fetch_sources(proxy_pool_t *pool) {
 
     size_t started = 0;
     for (size_t i = 0; i < workers; i++) {
+        if (daemon_shutting_down()) break;
         args[i].count = &total;
         args[i].mutex = &mutex;
         args[i].pool = pool;
@@ -649,6 +646,7 @@ static const char *const PROXY_TEST_CONTROL_HOST = "proxyjs.brdtnet.com";
 /* TCP connect to a proxy endpoint (IPv4 or hostname) with timeout. Returns a
  * blocking fd on success, -1 on failure. */
 static int proxy_tcp_connect(const char *host, uint16_t port, int timeout_sec) {
+    if (daemon_shutting_down()) return -1;
     char ip[64];
     if (inet_pton(AF_INET, host, &(struct in_addr){0}) == 1) {
         snprintf(ip, sizeof(ip), "%s", host);
@@ -679,11 +677,19 @@ static int proxy_tcp_connect(const char *host, uint16_t port, int timeout_sec) {
     int ret = connect(sock, (struct sockaddr *)&addr, sizeof(addr));
     if (ret < 0 && errno != EINPROGRESS) { close(sock); return -1; }
     if (ret != 0) {
-        fd_set wfds;
-        FD_ZERO(&wfds);
-        FD_SET(sock, &wfds);
-        ret = select(sock + 1, NULL, &wfds, NULL, &tv);
-        if (ret <= 0) { close(sock); return -1; }
+        uint64_t deadline = time_ms() + (uint64_t)timeout_sec * 1000ULL;
+        int connected = 0;
+        for (;;) {
+            if (daemon_shutting_down()) { close(sock); return -1; }
+            uint64_t now = time_ms();
+            if (now >= deadline) break;
+            uint64_t remain = deadline - now;
+            struct pollfd pfd = { .fd = sock, .events = POLLOUT };
+            int pr = poll(&pfd, 1, remain > 250 ? 250 : (int)remain);
+            if (pr > 0) { connected = 1; break; }
+            if (pr < 0 && errno != EINTR) break;
+        }
+        if (!connected) { close(sock); return -1; }
         int so_error = 0;
         socklen_t len = sizeof(so_error);
         if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_error, &len) != 0 ||
@@ -751,6 +757,7 @@ static void *test_worker(void *arg) {
     test_args_t *args = (test_args_t*)arg;
     
     for (size_t i = args->start_idx; i < args->end_idx; i++) {
+        if (daemon_shutting_down()) break;
         proxy_t *p = &args->pool->proxies[i];
         uint64_t start = time_ms();
         int alive = test_proxy_single(p, args->timeout_sec);
@@ -772,7 +779,7 @@ static void *test_worker(void *arg) {
 #define PROXY_TEST_MAX_WORKERS 32
 
 int proxy_pool_test_all(proxy_pool_t *pool, int workers, int timeout_sec, int sample) {
-    if (!pool || pool->count == 0) return 0;
+    if (!pool || pool->count == 0 || daemon_shutting_down()) return 0;
 
     size_t test_count = pool->count;
     if (sample > 0 && (size_t)sample < test_count) test_count = sample;
@@ -800,6 +807,7 @@ int proxy_pool_test_all(proxy_pool_t *pool, int workers, int timeout_sec, int sa
     size_t per_worker = (test_count + (size_t)workers - 1) / (size_t)workers;
     int started = 0;
     for (int i = 0; i < workers; i++) {
+        if (daemon_shutting_down()) break;
         args[i].pool = pool;
         args[i].start_idx = (size_t)i * per_worker;
         args[i].end_idx = ((size_t)i + 1) * per_worker;
@@ -849,6 +857,8 @@ static int http_status_ok(const char *resp) {
 /* Plain-HTTP POST with a JSON body (ip-api batch endpoint is HTTP only). */
 static int http_post_simple(const char *host, const char *path, const char *body,
                             char *out, size_t outsz) {
+    if (!host || !path || !body || !out || outsz < 2) return -1;
+    if (daemon_shutting_down()) return -1;
     struct addrinfo hints = {0}, *res = NULL;
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
@@ -858,22 +868,43 @@ static int http_post_simple(const char *host, const char *path, const char *body
         return -1;
     }
 
-    int sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) {
         log_warn("http_post_simple: socket failed errno=%d", errno);
         freeaddrinfo(res);
         return -1;
     }
+    int flags = fcntl(sock, F_GETFL, 0);
+    if (flags < 0 || fcntl(sock, F_SETFL, flags | O_NONBLOCK) < 0) {
+        log_warn("http_post_simple: fcntl failed errno=%d", errno);
+        close(sock); freeaddrinfo(res); return -1;
+    }
 
-    struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    if (connect(sock, res->ai_addr, res->ai_addrlen) < 0) {
+    int cres = connect(sock, res->ai_addr, res->ai_addrlen);
+    if (cres < 0 && errno != EINPROGRESS) {
         log_warn("http_post_simple: connect(%s) failed errno=%d", host, errno);
         close(sock); freeaddrinfo(res); return -1;
     }
     freeaddrinfo(res);
+    if (cres != 0) {
+        uint64_t deadline = time_ms() + 10000ULL;
+        int connected = 0;
+        for (;;) {
+            int wr = proxy_wait_fd(sock, POLLOUT, deadline);
+            if (wr < 0) { close(sock); return -1; }
+            if (wr == 0) break;
+            connected = 1;
+            break;
+        }
+        int so_error = 0;
+        socklen_t slen = sizeof(so_error);
+        if (!connected ||
+            getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_error, &slen) != 0 ||
+            so_error != 0) {
+            log_warn("http_post_simple: connect(%s) failed errno=%d", host, so_error);
+            close(sock); return -1;
+        }
+    }
 
     char req[8192];
     int rl = snprintf(req, sizeof(req),
@@ -885,24 +916,42 @@ static int http_post_simple(const char *host, const char *path, const char *body
         "User-Agent: earnapp-proxy/1.0\r\n"
         "\r\n%s", path, host, strlen(body), body);
     if (rl <= 0 || rl >= (int)sizeof(req)) { close(sock); return -1; }
+    uint64_t io_deadline = time_ms() + 10000ULL;
     size_t sent = 0;
     while (sent < (size_t)rl) {
+        if (daemon_shutting_down()) { close(sock); return -1; }
         ssize_t n = send(sock, req + sent, (size_t)rl - sent, MSG_NOSIGNAL);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            close(sock);
-            return -1;
+        if (n > 0) { sent += (size_t)n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (proxy_wait_fd(sock, POLLOUT, io_deadline) != 1) {
+                close(sock);
+                return -1;
+            }
+            continue;
         }
-        if (n == 0) { close(sock); return -1; }
-        sent += (size_t)n;
+        close(sock);
+        return -1;
     }
 
     size_t total = 0;
     while (total < outsz - 1) {
+        if (daemon_shutting_down()) { close(sock); return -1; }
         ssize_t n = recv(sock, out + total, outsz - 1 - total, 0);
-        if (n <= 0) break;
-        total += (size_t)n;
-        out[total] = '\0';
+        if (n > 0) {
+            total += (size_t)n;
+            out[total] = '\0';
+            continue;
+        }
+        if (n == 0) break;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            int wr = proxy_wait_fd(sock, POLLIN, io_deadline);
+            if (wr == 0) break;
+            if (wr < 0) { close(sock); return -1; }
+            continue;
+        }
+        break;
     }
     close(sock);
     if (total == 0) {
@@ -933,7 +982,7 @@ static int http_post_simple(const char *host, const char *path, const char *body
  * pool of a few hundred survivors costs a handful of requests instead of one
  * per proxy. Fails open: an unreachable geo API must not empty the pool. */
 int proxy_pool_filter_countries(proxy_pool_t *pool) {
-    if (!pool || pool->count == 0) return 0;
+    if (!pool || pool->count == 0 || daemon_shutting_down()) return 0;
 
     size_t alive = 0;
     for (size_t i = 0; i < pool->count; i++)
@@ -954,6 +1003,7 @@ int proxy_pool_filter_countries(proxy_pool_t *pool) {
 
     size_t n = 0;
     for (size_t i = 0; i <= pool->count; i++) {
+        if (daemon_shutting_down()) break;
         if (i < pool->count && pool->proxies[i].alive &&
             inet_pton(AF_INET, pool->proxies[i].host, &(struct in_addr){0}) == 1) {
             snprintf(bips[n], sizeof(bips[n]), "%s", pool->proxies[i].host);
@@ -982,7 +1032,7 @@ int proxy_pool_filter_countries(proxy_pool_t *pool) {
             int parsed_ok = 0;
             int post_rc = -1;
             for (int attempt = 0; attempt < 3 && post_rc != 0; attempt++) {
-                if (attempt) sleep_ms(1000);
+                if (attempt && proxy_sleep_ms(1000)) break;
                 post_rc = http_post_simple("ip-api.com",
                                            "/batch?fields=query,countryCode,hosting,proxy",
                                            body, resp, 32768);
@@ -1044,7 +1094,7 @@ int proxy_pool_filter_countries(proxy_pool_t *pool) {
             }
             n = 0;
             /* ip-api free tier: <=15 batch calls/minute. */
-            if (batches % 12 == 0 && i < pool->count) sleep_ms(5000);
+            if (batches % 12 == 0 && i < pool->count && proxy_sleep_ms(5000)) break;
         }
     }
 

@@ -291,7 +291,11 @@ int ws_recv_frame(tls_conn_t *conn, int *opcode, buf_t *payload, int timeout_s) 
                 goto done;
             }
             if (op == 0x9) { /* Ping: auto-pong, keep waiting for data frame */
-                ws_send_frame(conn, 0xA, ctrl.data, ctrl.len);
+                if (!ws_send_frame(conn, 0xA, ctrl.data, ctrl.len)) {
+                    buf_free(&ctrl);
+                    result = -1;
+                    goto done;
+                }
                 buf_free(&ctrl);
                 continue;
             }
@@ -379,27 +383,33 @@ int tls_read_full(tls_conn_t *conn, void *buf, size_t len, int timeout_s) {
 
     uint64_t wait_sec = timeout_s > 0 ? (uint64_t)timeout_s : 30ULL;
     uint64_t deadline = time_ms() + wait_sec * 1000ULL;
+    int pending_spins = 0;
 
     while (total < len) {
-        if (conn->ssl && SSL_pending(conn->ssl) <= 0) {
-            uint64_t now = time_ms();
-            if (now >= deadline) return total > 0 ? -1 : -2;
-            struct pollfd pfd = { .fd = conn->sock, .events = POLLIN };
-            int pr = poll(&pfd, 1, (int)(deadline - now));
-            if (pr == 0) return total > 0 ? -1 : -2;
-            if (pr < 0) {
-                if (errno == EINTR) continue;
-                return total > 0 ? -1 : -1;
-            }
-        }
-
+        if (daemon_shutting_down()) return -1;
         int r = tls_read(conn, (char *)buf + total, len - total);
         if (r > 0) {
             total += (size_t)r;
+            pending_spins = 0;
             continue;
         }
-        if (r < 0) return total > 0 ? -1 : -1;
-        /* r == 0: WANT_READ/timeout; loop re-checks deadline/poll. */
+        if (r < 0) return -1;
+
+        /* r == 0: WANT_READ/WANT_WRITE. SSL_pending() can stay positive while
+         * SSL_read makes no progress (e.g. WANT_WRITE), so only retry a few
+         * times before waiting; the deadline always applies. */
+        uint64_t now = time_ms();
+        if (conn->ssl && SSL_pending(conn->ssl) > 0 && pending_spins < 4) {
+            pending_spins++;
+            if (now < deadline) continue;
+        }
+        pending_spins = 0;
+        if (now >= deadline) return total > 0 ? -1 : -2;
+        uint64_t remain = deadline - now;
+        struct pollfd pfd = { .fd = conn->sock, .events = POLLIN };
+        int pr = poll(&pfd, 1, remain > 250 ? 250 : (int)remain);
+        if (pr == 0) continue;  /* slice or deadline: loop re-checks both */
+        if (pr < 0 && errno != EINTR) return -1;
     }
     return (int)total;
 }

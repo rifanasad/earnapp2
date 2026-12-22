@@ -243,6 +243,8 @@ size_t json_array_size(json_value_t *arr);
 json_value_t *json_array_get(json_value_t *arr, size_t idx);
 /* Serialize to a newly allocated JSON string (caller frees); NULL on OOM. */
 char *json_stringify(json_value_t *v);
+/* Append s as a quoted, escaped JSON string to buf. */
+int json_append_string(buf_t *buf, const char *s);
 
 /* ===== Proxy transport ===== */
 int socks5_handshake(int sock, const char *host, uint16_t port, int timeout_sec);

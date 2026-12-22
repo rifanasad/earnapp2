@@ -96,33 +96,38 @@ Server **baru mengirim job kalau device melaporkan status menguntungkan**:
 
 ---
 
-## 4. Rencana rebuild dari nol (arsitektur baru)
+## 4. Peta modul saat ini
 
 ```
 earnapp2/
   include/eapp.h          # unified header: semua tipe, konstanta, protokol
   src/
-    json.c                # parser JSON rekursif + json_get_bool yang BENAR
-    tls.c                 # TLS/WS: SNI benar, read/write, EOF mapping
+    common.c              # buffer, DNS cache/resolver, parser JSON + aksesor
+    tls.c                 # TLS (verifikasi + SNI), HTTP/1.1 client
     ws.c                  # framing WS (masking, ping/pong, fragment)
-    net.c                 # TCP connect non-blocking + DNS + SOCKS5/HTTP CONNECT
+    net.c                 # TCP connect + DNS + SOCKS5/HTTP CONNECT
     config.c              # sdk_config fetch + cloud_config decode_base64_shift
-    status.c              # idle_metrics + status_send heartbeat + status_get lengkap  <-- BARU
-    control.c             # control plane: install_device, is_ip_blocked, appConfig
-    tunnel.c              # agent tunnel + siklus tun/tun_report/tun_fin          <-- BARU
+    status.c              # idle_metrics + status_send heartbeat + status_get lengkap
+    registration.c        # control plane: register/install_device, is_ip_blocked, is_linked, appConfig
+    tunnel.c              # agent tunnel: mux TCP/UDP, stream_opt/use_ack, timeline, DNS
     proxy.c               # pool + geo + data-plane probe + allow-list negara
-    worker.c              # orkestrasi worker per-node + rotasi exit proxy
-    main.c                # argv (-n/--new, -c/--country, --direct), systemd notify
-  Makefile                # -std=c11 -O2 -Wall -Wextra, -lssl -lcrypto -lpthread
+    worker.c              # orkestrasi worker per-node + rotasi exit + heartbeat/redirect
+    registry.c            # nodes.txt I/O + helper file atomik
+    util.c                # logging + waktu
+    main.c                # argv (-n/--new, -c/--country, --direct), sinyal shutdown
+  tests/                  # test_main.c + test_tunnel.c + mock_server.c
+  Makefile                # -std=c11 -O2 -Wall -Wextra, -lssl -lcrypto -lpthread -ldl -lz
 ```
 
-**Prioritas perbaikan earning (berdampak langsung):**
-1. `status_send` heartbeat berkala (sesuai `activity_intervals`)
-2. `status_get` response LENGKAP & menguntungkan (bw nyata, idle true, cpu/mem rendah)
-3. `tun_report`/`tun_fin` lifecycle
-4. `tunnel_redirect` handling
-5. Pertahankan: single-IP, fleet failover, country allow-list, sticky data-plane exit,
-   data-plane probe (control-only detection), no-ID-ban-false-positive
+**Temuan §3 di atas adalah snapshot audit awal; perbaikan yang sudah diterapkan:**
+1. `status_send` heartbeat berkala (memakai `activity_intervals` dari `sdk_config`) — `worker.c`.
+2. `status_get` lengkap: `bw`/`raw_bw` nyata, idle, cpu/mem, wifi, ipv6 — `status.c`.
+3. Siklus hidup relay: `tun`/`tun_close`, window update `{vfd,win_size}`/`{vfd,ack}`,
+   `fin`, timeline (`tun_report`) dan `tun_destroy` — `tunnel.c` (ADR-ish: `tun_report`/`tun_fin` lama
+   tidak dikirim; memakai envelope `tun`/`tun_close` + update di luar envelope).
+4. `tunnel_redirect` menangani perpindahan control channel (host/port) — `worker.c`.
+5. Cert pinning tetap belum diterapkan (`pin_certs` diterima tanpa efek) — lihat batasan.
+6. Backhaul sticky per source-IP dan `active_limit:2` adalah kebijakan server, bukan bug client.
 
 ---
 

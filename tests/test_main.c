@@ -43,6 +43,10 @@ static void check_impl(int ok, const char *file, int line, const char *fmt, ...)
 
 #define CHECK(cond, ...) check_impl(!!(cond), __FILE__, __LINE__, __VA_ARGS__)
 
+/* proxy.c/tls.c/ws.c reference this worker-owned shutdown predicate. */
+static int g_test_shutdown = 0;
+int daemon_shutting_down(void) { return g_test_shutdown; }
+
 /* ===== Local socket helpers ===== */
 
 static int connect_local(uint16_t port) {
@@ -153,6 +157,15 @@ static void test_json(void) {
         free(s);
         json_free(c);
     }
+
+    /* Escaped string builder used for server-supplied IPC command echo. */
+    buf_t esc;
+    CHECK(buf_init(&esc, 32) == 0, "esc buf init");
+    CHECK(json_append_string(&esc, "a\"b\\c\n\x01") == 0, "json_append_string");
+    CHECK(strcmp(buf_cstr(&esc), "\"a\\\"b\\\\c\\n\\u0001\"") == 0,
+          "json_append_string escapes quotes/control: %s", buf_cstr(&esc));
+    CHECK(json_append_string(&esc, NULL) != 0, "json_append_string rejects NULL");
+    buf_free(&esc);
 
     /* Malformed inputs must all be rejected. */
     const char *bad[] = {
@@ -928,6 +941,30 @@ static void test_proxy_pool_ops(void) {
     rmdir(dir);
 }
 
+/* Pool maintenance paths must bail out without network calls once shutdown is
+ * requested, and leave pool entries untouched. */
+static void test_shutdown_predicates(void) {
+    proxy_pool_t pool = {0};
+    CHECK(proxy_pool_add(&pool, PROXY_HTTP, "127.0.0.1", 1) == 0, "shutdown fixture add");
+    g_test_shutdown = 1;
+    CHECK(proxy_pool_test_all(&pool, 2, 1, 0) == 0, "test_all short-circuits on shutdown");
+    CHECK(proxy_pool_filter_countries(&pool) == 0, "filter_countries short-circuits on shutdown");
+    CHECK(proxy_pool_fetch_sources(&pool) == 0, "fetch_sources short-circuits on shutdown");
+    CHECK(proxy_pool_fetch_api_sources(&pool) == 0, "fetch_api_sources short-circuits on shutdown");
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0) {
+        CHECK(socks5_handshake(sv[0], "example.com", 443, 3) == 0,
+              "socks5 handshake aborts on shutdown");
+        CHECK(http_connect_handshake(sv[0], "example.com", 443, 3) == 0,
+              "http connect handshake aborts on shutdown");
+        close(sv[0]);
+        close(sv[1]);
+    }
+    g_test_shutdown = 0;
+    CHECK(pool.proxies[0].alive == 1, "shutdown path leaves pool untouched");
+    proxy_pool_free(&pool);
+}
+
 /* ===== File helpers, registry, cloud-config decode ===== */
 
 static void test_files_registry_config(void) {
@@ -993,6 +1030,7 @@ int main(void) {
     test_status_module();
     test_proxy_validation();
     test_proxy_pool_ops();
+    test_shutdown_predicates();
     test_files_registry_config();
 
     printf("tests: %d passed, %d failed\n", g_pass, g_fail);
