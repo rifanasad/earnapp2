@@ -516,8 +516,8 @@ static int link_client_lookup(link_client_t *c, const char *uuid,
 }
 
 /* Default single connection used by node_is_linked() callers outside the -n
- * wait pool (e.g. the startup link gate). Serialized so it is safe if called
- * from multiple threads; registration_wait_linked gives each worker its own
+ * wait pool (direct API/tests). Serialized so it is safe if called from
+ * multiple threads; registration_wait_linked gives each worker its own
  * link_client_t instead of contending on this lock. */
 static pthread_mutex_t g_link_conn_mu = PTHREAD_MUTEX_INITIALIZER;
 static link_client_t g_link_default;
@@ -937,7 +937,7 @@ static void *reg_worker(void *arg) {
 /* Register exactly `count` fresh nodes and append each claim URL to
  * wait_for_linked.txt. nodes.txt is never touched here: a uuid enters the
  * linked registry only after /is_linked confirms it in registration_wait_linked
- * (or the startup link gate prunes confirmed-unlinked entries). */
+ * during the -n flow. */
 int registration_daemon(int count, int max_workers) {
     if (count <= 0) return 0;
     log_debug("Starting registration daemon: count=%d, workers=%d", count, max_workers);

@@ -698,8 +698,8 @@ static int worker_try_register(worker_t *w) {
                                      install_url, sizeof(install_url), 3);
     if (reg == 0) {
         /* install_device is re-run per worker on every start; the claim URL is
-         * debug-only here so earnapp.com/r/ links surface only for unlinked
-         * nodes (link gate) and genuinely new nodes (wait_for_linked.txt). */
+         * debug-only here so earnapp.com/r/ links surface only for genuinely
+         * new nodes during -n registration (wait_for_linked.txt). */
         log_debug("Worker %s: registered OK -> %s", w->uuid, install_url);
         return 0;
     }
@@ -1032,19 +1032,6 @@ static void *proxy_maintainer(void *arg) {
 
 /* ===== Public entry point ===== */
 
-/* Startup gate: EarnApp only assigns work to nodes the user has linked to
- * their account (https://earnapp.com/r/<uuid>). Retries once on API failure. */
-static int node_linked_check(const char *uuid, char *user, size_t user_len) {
-    for (int attempt = 0; attempt < 2; attempt++) {
-        int r = node_is_linked(uuid, user, user_len);
-        if (r >= 0) return r;
-        if (attempt == 0) {
-            if (interruptible_sleep_ms(2000)) return -1;
-        }
-    }
-    return -1;
-}
-
 int workers_run(node_registry_t *reg, proxy_pool_t *pool, int direct) {
     if (!reg || reg->count == 0) {
         log_error("No nodes to run");
@@ -1066,35 +1053,13 @@ int workers_run(node_registry_t *reg, proxy_pool_t *pool, int direct) {
     /* Heartbeats must start immediately even if the config fetch failed. */
     if (g_cfg.activity_interval_ms <= 0) g_cfg.activity_interval_ms = 600000;
 
-    int wi = 0, n_linked = 0, n_unlinked = 0, n_unknown = 0, pruned = 0;
+    /* Normal runs trust nodes.txt and do not call /is_linked: link checks and
+     * promotion belong to the -n wait flow (registration_wait_linked). */
+    int wi = 0;
     for (size_t i = 0; i < reg->count; i++) {
         if (daemon_shutting_down()) break;
         if (!reg->nodes[i].active) continue;
         const char *uuid = reg->nodes[i].uuid;
-        char link_user[128] = {0};
-        int link_state = node_linked_check(uuid, link_user, sizeof(link_user));
-        if (link_state == 0) {
-            n_unlinked++;
-            /* Invariant: nodes.txt only holds linked nodes. Drop confirmed
-             * unlinked entries (reconcile usually already removed them). */
-            reg->nodes[i].active = 0;
-            pruned++;
-            log_warn("Node %s is not linked to an EarnApp account; skipping "
-                     "(link it at https://earnapp.com/r/%s)", uuid, uuid);
-            interruptible_sleep_ms(250);   /* space out API calls */
-            continue;
-        }
-        if (link_state == 1) {
-            n_linked++;
-            /* Linked nodes are the normal case; keep them out of the default
-             * output so only unlinked nodes (with their claim URL) stand out. */
-            log_debug("Node %s linked%s%s", uuid,
-                      link_user[0] ? " to " : "", link_user);
-        } else {
-            n_unknown++;
-            log_warn("Node %s: link check failed; running anyway", uuid);
-        }
-        interruptible_sleep_ms(250);       /* space out API calls */
 
         worker_t *w = &g_workers[wi];
         snprintf(w->uuid, EAPP_MAX_UUID, "%s", uuid);
@@ -1115,19 +1080,10 @@ int workers_run(node_registry_t *reg, proxy_pool_t *pool, int direct) {
         wi++;
     }
     g_worker_count = wi;
-    if (pruned) {
-        if (registry_save(EAPP_REGISTRY_FILE, reg) != 0)
-            log_warn("Failed to save pruned registry to %s", EAPP_REGISTRY_FILE);
-        else
-            log_debug("Removed %d unlinked node(s) from %s (only linked nodes kept)",
-                      pruned, EAPP_REGISTRY_FILE);
-    }
-    log_info("Node link check: %d linked, %d unlinked (skipped), %d unknown",
-             n_linked, n_unlinked, n_unknown);
     if (wi == 0) {
         detach_proxy_pool();
         if (daemon_shutting_down()) return 0;
-        log_error("No linked active nodes to run");
+        log_error("No active nodes to run");
         return 1;
     }
 
