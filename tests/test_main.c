@@ -1483,6 +1483,51 @@ static void test_files_registry_config(void) {
     CHECK(config_decode_cloud("====") == NULL, "cloud decode rejects all padding");
 }
 
+/* ===== Pass 7: state path resolution + legacy migration =====
+ * eapp_state_init() flips a process-global and cannot be undone, so this runs
+ * LAST — after every test that depends on the CWD-relative fallback accessors.
+ * EAPP_STATE_DIR (relative, inside a tests/ temp tree we chdir into) keeps it
+ * entirely away from the real ~/.earnapp, so it is safe alongside live state. */
+static void test_eapp_state_paths(void) {
+    char saved_cwd[512];
+    if (!getcwd(saved_cwd, sizeof(saved_cwd))) return;
+    char tmpl[] = "tests/tmp_eapp_state_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    if (!dir) return;
+    if (chdir(dir) != 0) { rmdir(dir); return; }
+
+    static const char FIXTURE[] = "node-a\nnode-b\n";
+    const size_t FIXLEN = sizeof(FIXTURE) - 1;             /* 14 bytes */
+    file_write_all("nodes.txt", FIXTURE, FIXLEN);          /* legacy CWD state */
+    setenv("EAPP_STATE_DIR", "state", 1);                  /* relative to dir  */
+
+    CHECK(eapp_state_init(NULL, NULL) == 0, "state init resolves default dir");
+    CHECK(strcmp(eapp_nodes_file(), "state/nodes.txt") == 0,
+          "nodes path under state dir");
+    CHECK(eapp_proxy_user_provided() == 0, "no -pf => proxy not user-provided");
+
+    eapp_state_migrate_legacy(0, 0);
+    char *data = NULL;
+    size_t len = 0;
+    CHECK(file_read_all("state/nodes.txt", &data, &len) == 0 && data &&
+          len == FIXLEN && memcmp(data, FIXTURE, FIXLEN) == 0,
+          "legacy nodes.txt migrated into state dir");
+    free(data);
+
+    CHECK(eapp_state_init(NULL, "myproxies.txt") == 0, "state init with -pf override");
+    CHECK(eapp_proxy_user_provided() == 1, "-pf marks proxy user-provided");
+    CHECK(strcmp(eapp_proxy_file(), "myproxies.txt") == 0, "-pf proxy path honored");
+
+    setenv("EAPP_STATE_DIR", "", 1);
+    if (chdir(saved_cwd) != 0) return;
+    /* Remove the temp tree (dir is repo-relative: tests/tmp_eapp_state_XXXXXX). */
+    char p[600];
+    snprintf(p, sizeof(p), "%s/nodes.txt", dir);      unlink(p);
+    snprintf(p, sizeof(p), "%s/state/nodes.txt", dir); unlink(p);
+    snprintf(p, sizeof(p), "%s/state", dir);          rmdir(p);
+    snprintf(p, sizeof(p), "%s", dir);                rmdir(p);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     unsetenv("EAPP_TLS_SPKI_PINS");
@@ -1504,6 +1549,7 @@ int main(void) {
     test_proxy_bootstrap_shutdown();
     test_shutdown_predicates();
     test_files_registry_config();
+    test_eapp_state_paths();   /* last: flips the global state-path switch */
 
     printf("tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

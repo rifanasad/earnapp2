@@ -25,14 +25,25 @@ static int client_request(const char *method, const char *path,
                           const char *content_type, const reg_route_t *route,
                           http_resp_t *resp);
 
-/* ===== Registration rate gate =====
- * The server limits /install_device per source IP: a concurrent burst of 30
- * workers produced 10 successes and 20 HTTP 429s. Serialise requests into
- * spaced slots so workers queue instead of stampeding, and honour any
- * Retry-After hint on 429. */
-#define REG_MIN_INTERVAL_MS 900
+/* ===== Registration rate gate (429-patient) =====
+ * The server limits /install_device per source IP: a concurrent burst produced
+ * heavy HTTP 429s. Two layers keep registration a good citizen instead of a
+ * stampede: (1) a global spaced-slot gate so requests leave one at a time, and
+ * (2) a GLOBAL cooldown deadline every worker pauses behind on a 429, pushed
+ * forward with exponential backoff (and any Retry-After hint) so the whole pool
+ * backs off together rather than a few workers hammering through. A 200 resets
+ * the consecutive-429 escalation. This is deliberately "respect the rate limit
+ * and be patient so the run completes", NOT rate-limit evasion. */
+#define REG_MIN_INTERVAL_MS    2000     /* baseline spacing between requests    */
+#define REG_RETRY_AFTER_CAP_MS 600000   /* honour Retry-After up to 10 minutes  */
+#define REG_COOLDOWN_CEILING_MS 1800000 /* never pause > 30 min in one window   */
+#define REG_CONSEC_429_CEILING 60       /* give up after 60 straight 429 rounds */
+
 static pthread_mutex_t g_reg_gate_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_reg_next_slot_ms = 0;
+static atomic_uint_least64_t g_reg_cooldown_until_ms = 0; /* global 429 pause  */
+static atomic_uint g_reg_consec_429 = 0;                  /* escalation count   */
+static atomic_int g_reg_giveup = 0;                       /* ceiling tripped    */
 
 static int reg_sleep_ms(long ms) {
     long left = ms > 0 ? ms : 0;
@@ -45,7 +56,53 @@ static int reg_sleep_ms(long ms) {
     return daemon_shutting_down() ? 1 : 0;
 }
 
+/* A 200 means the limit eased: stop escalating. The cooldown deadline is left
+ * to expire on its own (other workers may still be mid-pause). */
+static void reg_note_success(void) {
+    atomic_store_explicit(&g_reg_consec_429, 0, memory_order_relaxed);
+}
+
+/* Record a 429: push the global cooldown forward by an exponential backoff
+ * (floored by Retry-After), and trip the give-up ceiling if it never eases.
+ * CAS so concurrent 429s only ever move the deadline forward, never back. */
+static void reg_note_429(long retry_after_ms) {
+    unsigned n = atomic_fetch_add_explicit(&g_reg_consec_429, 1, memory_order_relaxed) + 1;
+    if (n > REG_CONSEC_429_CEILING) {
+        atomic_store_explicit(&g_reg_giveup, 1, memory_order_relaxed);
+        if (n == REG_CONSEC_429_CEILING + 1)
+            log_warn("Registration throttled: %u consecutive 429s; giving up on this "
+                     "round (nodes registered so far are saved).", n);
+    }
+    long backoff = (long)REG_MIN_INTERVAL_MS * 2;
+    for (unsigned i = 1; i < n && backoff < REG_COOLDOWN_CEILING_MS; i++) backoff *= 2;
+    if (retry_after_ms > backoff) backoff = retry_after_ms;
+    if (backoff > REG_COOLDOWN_CEILING_MS) backoff = REG_COOLDOWN_CEILING_MS;
+    for (;;) {
+        uint64_t cur = atomic_load_explicit(&g_reg_cooldown_until_ms, memory_order_relaxed);
+        uint64_t now = time_ms();
+        uint64_t want = (now > cur ? now : cur) + (uint64_t)backoff;
+        if (atomic_compare_exchange_weak_explicit(&g_reg_cooldown_until_ms, &cur, want,
+                memory_order_relaxed, memory_order_relaxed))
+            break;
+    }
+}
+
+static int reg_giveup(void) {
+    return atomic_load_explicit(&g_reg_giveup, memory_order_relaxed);
+}
+
 static void reg_rate_wait(void) {
+    /* Pause behind any global 429 cooldown first (shutdown-aware slices) before
+     * reserving an individual slot — otherwise workers reserve slots during the
+     * cooldown and stampede the instant it lifts. */
+    for (;;) {
+        uint64_t now = time_ms();
+        uint64_t cd = atomic_load_explicit(&g_reg_cooldown_until_ms, memory_order_relaxed);
+        if (now >= cd) break;
+        uint64_t wait = cd - now;
+        if (wait > 500) wait = 500;
+        if (reg_sleep_ms((long)wait)) return;
+    }
     pthread_mutex_lock(&g_reg_gate_mu);
     uint64_t now = time_ms();
     uint64_t slot = (now > g_reg_next_slot_ms) ? now : g_reg_next_slot_ms;
@@ -65,7 +122,7 @@ static long parse_retry_after_ms(const http_resp_t *resp) {
         if (end != p && secs >= 0) {
             long ms = secs * 1000;
             if (ms < 500) ms = 500;
-            if (ms > 60000) ms = 60000;
+            if (ms > REG_RETRY_AFTER_CAP_MS) ms = REG_RETRY_AFTER_CAP_MS;
             return ms;
         }
     }
@@ -102,8 +159,12 @@ static int do_register(const char *uuid, proxy_type_t ptype, const char *phost, 
         EAPP_VERSION, EAPP_ARCH, EAPP_APPID, EAPP_OS);
     if (blen <= 0 || blen >= (int)sizeof(body)) return -1;
 
+    int saw_429 = 0;
     for (int attempt = 0; attempt < max_attempts; attempt++) {
         if (daemon_shutting_down()) return -1;
+        /* Permanently throttled (consecutive-429 ceiling): stop and let the
+         * caller report the partial result instead of looping forever. */
+        if (reg_giveup()) return -2;
         reg_rate_wait();
         http_resp_t resp = {0};
         int rc = client_request("POST", "/install_device", body, (size_t)blen,
@@ -112,6 +173,7 @@ static int do_register(const char *uuid, proxy_type_t ptype, const char *phost, 
         long retry_after = (status == 429) ? parse_retry_after_ms(&resp) : -1;
 
         if (rc == 0 && status == 200 && response_has_ok(&resp)) {
+            reg_note_success();
             /* Per-node registration detail; debug-only so the run output is
              * not flooded with install_device confirmations for linked nodes. */
             log_debug("Registered: %s -> install_device (resp=%.200s)", uuid,
@@ -119,10 +181,19 @@ static int do_register(const char *uuid, proxy_type_t ptype, const char *phost, 
             http_resp_free(&resp);
             return 0;
         }
-        log_warn("register %s gagal (percobaan %d/%d) rc=%d status=%d%s, retry...",
-                 uuid + (strncmp(uuid, "sdk-node-", 9) == 0 ? 9 : 0),
-                 attempt + 1, max_attempts, rc, status,
-                 (status == 200 && rc == 0) ? " (bad body)" : "");
+        if (status == 429) {
+            /* Expected pacing, not a defect: debug-only, and the global cooldown
+             * (set here) paces every worker rather than spamming per-attempt. */
+            saw_429 = 1;
+            reg_note_429(retry_after);
+            log_debug("register throttled (429), global backoff (attempt %d/%d)",
+                      attempt + 1, max_attempts);
+        } else {
+            log_warn("register %s gagal (percobaan %d/%d) rc=%d status=%d%s, retry...",
+                     uuid + (strncmp(uuid, "sdk-node-", 9) == 0 ? 9 : 0),
+                     attempt + 1, max_attempts, rc, status,
+                     (status == 200 && rc == 0) ? " (bad body)" : "");
+        }
         http_resp_free(&resp);
 
         if (attempt + 1 < max_attempts) {
@@ -132,7 +203,8 @@ static int do_register(const char *uuid, proxy_type_t ptype, const char *phost, 
             if (reg_sleep_ms(delay_ms)) return -1;
         }
     }
-    return -1;
+    /* -2 = rate-limited (do not count as a genuine failure); -1 = real failure. */
+    return saw_429 ? -2 : -1;
 }
 
 /* ---- is_ip_blocked: gate check the SDK makes before relaying ---- */
@@ -221,6 +293,45 @@ int node_is_linked(const char *uuid, char *user_out, size_t user_len) {
     json_free(root);
     http_resp_free(&resp);
     return linked;
+}
+
+/* Poll the -n run's new uuids until they are all linked to the account. Every
+ * check goes through the registration rate gate (serial, paced, and behind any
+ * active 429 cooldown) so we never stampede the control plane; already-linked
+ * uuids are skipped on later passes, so the cost drops as the user links them.
+ * A check that errors (-1) is treated as "unknown" and simply retried on the
+ * next pass — never assumed unlinked. Returns 0 when all are linked, -1 on
+ * shutdown (Ctrl-C). */
+int registration_wait_linked(char **uuids, int n) {
+    if (!uuids || n <= 0) return 0;
+    char *linked = calloc((size_t)n, 1);
+    if (!linked) return -1;
+    int all_linked = 0;
+    while (!daemon_shutting_down()) {
+        all_linked = 1;
+        int linked_count = 0;
+        for (int i = 0; i < n; i++) {
+            if (linked[i]) { linked_count++; continue; }
+            all_linked = 0;
+            reg_rate_wait();                 /* serial pacing + 429 cooldown */
+            if (daemon_shutting_down()) break;
+            int st = node_is_linked(uuids[i], NULL, 0);
+            if (st == 1) {
+                linked[i] = 1;
+                linked_count++;
+                log_info("Node linked (%d/%d)", linked_count, n);
+            }
+            /* st == 0 (not yet linked) or -1 (unknown): re-check next pass. */
+        }
+        if (all_linked || daemon_shutting_down()) break;
+        if (reg_sleep_ms(5000)) break;       /* inter-pass pause, Ctrl-C aware */
+    }
+    free(linked);
+    if (all_linked && !daemon_shutting_down()) {
+        log_info("All %d nodes are linked.", n);
+        return 0;
+    }
+    return -1;
 }
 
 int register_node_attempts(const char *uuid, proxy_type_t ptype, const char *phost,
@@ -342,12 +453,16 @@ static void *reg_worker(void *arg) {
 
     while (!daemon_shutting_down()) {
         pthread_mutex_lock(args->mutex);
-        if (*args->successes >= args->target_nodes || *args->failures >= args->max_failures) {
+        if (*args->successes >= args->target_nodes ||
+            *args->failures >= args->max_failures || reg_giveup()) {
             pthread_mutex_unlock(args->mutex);
             break;
         }
         pthread_mutex_unlock(args->mutex);
 
+        /* A fresh uuid is generated per attempt, so a uuid that failed a
+         * transient check is abandoned and re-registered as new; server-side
+         * duplicates can accumulate. Pre-existing behaviour, unchanged here. */
         char *uuid = generate_uuid();
         if (!uuid) { reg_sleep_ms(500); continue; }
         char url[512];
@@ -359,15 +474,23 @@ static void *reg_worker(void *arg) {
             (*args->successes)++;
             registry_add(args->registry, uuid);
             file_append_line(EAPP_NEW_NODE_URLS_FILE, url);
-            log_info("Daemon: registered %s (%d/%d)", uuid, *args->successes, args->target_nodes);
+            log_debug("Daemon: registered %s (%d/%d)", uuid,
+                      *args->successes, args->target_nodes);
+        } else if (ret == -2) {
+            /* Rate-limited (429) or give-up ceiling: NOT a genuine failure, so it
+             * does not consume the failure budget. The global cooldown paces the
+             * next attempt; the uuid is simply retried fresh. */
+            log_debug("Daemon: throttled (rate-limited), will retry");
         } else {
             (*args->failures)++;
-            log_warn("Daemon: registration failed (%d/%d failures)", *args->failures, args->max_failures);
+            log_warn("Daemon: registration failed (%d/%d failures)",
+                     *args->failures, args->max_failures);
         }
         pthread_mutex_unlock(args->mutex);
 
         free(uuid);
 
+        if (reg_giveup()) break;
         if (reg_sleep_ms(500 + (rand() % 1000))) break;
     }
 
@@ -375,7 +498,7 @@ static void *reg_worker(void *arg) {
 }
 
 int registration_daemon(int target_nodes, int max_workers) {
-    log_info("Starting registration daemon: target=%d, workers=%d", target_nodes, max_workers);
+    log_debug("Starting registration daemon: target=%d, workers=%d", target_nodes, max_workers);
 
     node_registry_t registry = {0};
     if (registry_load(EAPP_REGISTRY_FILE, &registry) != 0) {
@@ -387,7 +510,7 @@ int registration_daemon(int target_nodes, int max_workers) {
     for (size_t i = 0; i < registry.count; i++) {
         if (registry.nodes[i].active) existing++;
     }
-    log_info("Existing active nodes: %d", existing);
+    log_debug("Existing active nodes: %d", existing);
 
     if (existing >= target_nodes) {
         log_info("Already have enough nodes (%d >= %d)", existing, target_nodes);
@@ -436,7 +559,7 @@ int registration_daemon(int target_nodes, int max_workers) {
     if (registry_save(EAPP_REGISTRY_FILE, &registry) != 0)
         log_error("registration_daemon: failed to save registry");
 
-    log_info("Registration daemon done: %d new nodes, %d failures", successes, failures);
+    log_debug("Registration daemon done: %d new nodes, %d failures", successes, failures);
 
     free(threads);
     free(args);

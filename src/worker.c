@@ -898,7 +898,10 @@ static void *proxy_maintainer(void *arg) {
 
         uint64_t now = time_ms();
         size_t alive = alive_count();
-        if (alive < 80 || now - last_refill > 600000ULL) {
+        /* -pf: the user supplied the proxy file; never auto-fetch from providers
+         * (the reval/probe and file-merge passes below still run). */
+        if (!eapp_proxy_user_provided() &&
+            (alive < 80 || now - last_refill > 600000ULL)) {
             if (last_refill == 0 || now - last_refill > 120000ULL) {
                 last_refill = now;
                 proxy_pool_t cand;

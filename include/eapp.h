@@ -48,11 +48,36 @@
 #define EAPP_SDK_CONFIG_URL   "https://clientsdk.bright-sdk.com/sdk_config.json"
 #define EAPP_CLOUD_CONFIG_URL "https://cdn-cloud.b-cdn.net/static/cloud_config.dat"
 
-/* ===== Local files (project-local, never /etc) ===== */
-#define EAPP_REGISTRY_FILE    "nodes.txt"
-#define EAPP_PROXY_FILE       "proxies.txt"
-#define EAPP_BANNED_FILE      "proxies_banned.txt"
-#define EAPP_NEW_NODE_URLS_FILE "new_node_urls.txt"
+/* ===== Local state files =====
+ * Resolved once at startup by eapp_state_init(): default state dir is
+ * ~/.earnapp/ (auto-created), overridable per-file with -nf/--nodes-file and
+ * -pf/--proxy-file, or wholesale with the EAPP_STATE_DIR env var. The accessors
+ * below return process-lifetime buffers; when eapp_state_init() has not run
+ * (unit tests, library callers) they fall back to the legacy CWD-relative names
+ * so isolated temp-dir tests keep working untouched. Set before any thread
+ * starts; migration of legacy CWD files is explicit (eapp_state_migrate_legacy)
+ * and only ever called from main, never from a test or library path. */
+const char *eapp_nodes_file(void);
+const char *eapp_proxy_file(void);
+const char *eapp_banned_file(void);
+const char *eapp_new_urls_file(void);
+/* Nonzero when -pf supplied a user proxy file: never fetch/bootstrap or persist
+ * proxies over it. */
+int eapp_proxy_user_provided(void);
+/* Resolve the four state paths from overrides (NULL = default ~/.earnapp/<name>)
+ * or EAPP_STATE_DIR; creates the state dir and any override parent dir. Returns
+ * 0 on success, -1 on an over-long path (>399) or mkdir failure. */
+int eapp_state_init(const char *nodes_override, const char *proxy_override);
+/* Copy legacy CWD-relative state files (./nodes.txt, ./proxies.txt,
+ * ./proxies_banned.txt, ./new_node_urls.txt) into the default state dir, but
+ * only for non-overridden paths and only when the target is missing. Call once
+ * from main after eapp_state_init; never from tests/library. */
+void eapp_state_migrate_legacy(int nodes_overridden, int proxy_overridden);
+
+#define EAPP_REGISTRY_FILE       eapp_nodes_file()
+#define EAPP_PROXY_FILE          eapp_proxy_file()
+#define EAPP_BANNED_FILE         eapp_banned_file()
+#define EAPP_NEW_NODE_URLS_FILE  eapp_new_urls_file()
 
 #define EAPP_MAX_HOSTNAME     256
 #define EAPP_MAX_UUID         64
@@ -396,6 +421,11 @@ int register_node_attempts(const char *uuid, proxy_type_t ptype, const char *pho
                            int max_attempts);
 int registration_daemon(int target_nodes, int max_workers);
 int registration_parallel(int target_nodes, int workers);
+/* Poll node_is_linked for `n` caller-owned uuids, rate-limited through the
+ * registration gate (serial, only-not-yet-linked re-checked each pass), until
+ * every one is linked or shutdown. Reports "linked X/N" progress. Returns 0 when
+ * all are linked, -1 on shutdown. Used by the -n registration flow. */
+int registration_wait_linked(char **uuids, int n);
 int register_node(const char *uuid, proxy_type_t ptype, const char *phost, uint16_t pport,
                   char *url_out, size_t url_len);
 char *generate_uuid(void);

@@ -245,3 +245,97 @@ int mkdir_p(const char *path, mode_t mode) {
     free(p);
     return rc;
 }
+
+/* ===== State file paths (~/.earnapp default; -nf/-pf / EAPP_STATE_DIR) =====
+ * Resolved once by eapp_state_init() before any thread starts. The accessors
+ * fall back to the legacy CWD-relative names when not initialised, so unit
+ * tests that chdir into a temp dir and never call eapp_state_init() keep
+ * exercising the pool/ban/registry helpers against their own sandbox, and no
+ * test or library path can ever touch (or migrate) the real ~/.earnapp state. */
+
+#define EAPP_STATE_PATH_MAX 400
+
+static char g_state_nodes[EAPP_STATE_PATH_MAX];
+static char g_state_proxy[EAPP_STATE_PATH_MAX];
+static char g_state_banned[EAPP_STATE_PATH_MAX];
+static char g_state_urls[EAPP_STATE_PATH_MAX];
+static int g_state_inited = 0;
+static int g_proxy_user_provided = 0;
+
+const char *eapp_nodes_file(void) { return g_state_inited ? g_state_nodes : "nodes.txt"; }
+const char *eapp_proxy_file(void) { return g_state_inited ? g_state_proxy : "proxies.txt"; }
+const char *eapp_banned_file(void) { return g_state_inited ? g_state_banned : "proxies_banned.txt"; }
+const char *eapp_new_urls_file(void) { return g_state_inited ? g_state_urls : "new_node_urls.txt"; }
+int eapp_proxy_user_provided(void) { return g_proxy_user_provided; }
+
+/* Create the parent directory of an override path (its own dirname). */
+static int ensure_parent_dir(const char *path) {
+    char tmp[EAPP_STATE_PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    char *slash = strrchr(tmp, '/');
+    if (!slash || slash == tmp) return 0;   /* no parent-dir component */
+    *slash = '\0';
+    return mkdir_p(tmp, 0700);
+}
+
+int eapp_state_init(const char *nodes_override, const char *proxy_override) {
+    if (nodes_override && strlen(nodes_override) >= EAPP_STATE_PATH_MAX) return -1;
+    if (proxy_override && strlen(proxy_override) >= EAPP_STATE_PATH_MAX) return -1;
+
+    char statedir[EAPP_STATE_PATH_MAX];
+    const char *env_dir = getenv("EAPP_STATE_DIR");
+    if (env_dir && env_dir[0]) {
+        if (strlen(env_dir) >= EAPP_STATE_PATH_MAX - 32) return -1;
+        snprintf(statedir, sizeof(statedir), "%s", env_dir);
+    } else {
+        const char *home = getenv("HOME");
+        if (!home || !home[0]) home = ".";
+        if (strlen(home) >= EAPP_STATE_PATH_MAX - 32) return -1;
+        snprintf(statedir, sizeof(statedir), "%s/.earnapp", home);
+    }
+    if (mkdir_p(statedir, 0700) != 0) return -1;
+
+    if (nodes_override && nodes_override[0]) {
+        snprintf(g_state_nodes, sizeof(g_state_nodes), "%s", nodes_override);
+        if (ensure_parent_dir(g_state_nodes) != 0) return -1;
+    } else {
+        snprintf(g_state_nodes, sizeof(g_state_nodes), "%s/nodes.txt", statedir);
+    }
+
+    if (proxy_override && proxy_override[0]) {
+        g_proxy_user_provided = 1;
+        snprintf(g_state_proxy, sizeof(g_state_proxy), "%s", proxy_override);
+        if (ensure_parent_dir(g_state_proxy) != 0) return -1;
+    } else {
+        snprintf(g_state_proxy, sizeof(g_state_proxy), "%s/proxies.txt", statedir);
+    }
+
+    snprintf(g_state_banned, sizeof(g_state_banned), "%s/proxies_banned.txt", statedir);
+    snprintf(g_state_urls, sizeof(g_state_urls), "%s/new_node_urls.txt", statedir);
+    g_state_inited = 1;
+    return 0;
+}
+
+/* Copy one legacy CWD file into the state dir only when the target is missing
+ * (never clobber). Atomic via file_write_all. */
+static void migrate_state_file(const char *target, const char *legacy_name) {
+    if (!target || !target[0] || !legacy_name) return;
+    if (access(target, F_OK) == 0) return;          /* target exists: leave it */
+    if (access(legacy_name, F_OK) != 0) return;     /* no legacy file in CWD */
+    char *data = NULL;
+    size_t len = 0;
+    if (file_read_all(legacy_name, &data, &len) != 0) return;
+    if (file_write_all(target, data, len) != 0)
+        log_warn("state: failed to migrate %s -> %s", legacy_name, target);
+    else
+        log_info("state: migrated %s -> %s", legacy_name, target);
+    free(data);
+}
+
+void eapp_state_migrate_legacy(int nodes_overridden, int proxy_overridden) {
+    if (!g_state_inited) return;
+    if (!nodes_overridden) migrate_state_file(g_state_nodes, "nodes.txt");
+    if (!proxy_overridden) migrate_state_file(g_state_proxy, "proxies.txt");
+    migrate_state_file(g_state_banned, "proxies_banned.txt");
+    migrate_state_file(g_state_urls, "new_node_urls.txt");
+}
