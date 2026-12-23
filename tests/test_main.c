@@ -1461,15 +1461,37 @@ static void test_proxy_country_url(void) {
           strstr(out, "country=all") == NULL,
           "proxyscrape country injected, socks5 marker preserved");
 
-    /* geonode: filter[country] appended. */
+    /* geonode: real query param is country=US (filter[country] is ignored). */
     url = "https://proxylist.geonode.com/api/proxy-list?limit=500&page=1&sort_by=lastChecked&sort_type=desc&protocols=http";
     proxy_source_url_for_country(url, out, sizeof(out));
-    CHECK(strstr(out, "filter[country]=US") != NULL, "geonode country injected");
+    CHECK(strstr(out, "country=US") != NULL && strstr(out, "filter[country]") == NULL,
+          "geonode country injected");
+    url = "https://proxylist.geonode.com/api/proxy-list?limit=500&country=US&protocols=http";
+    proxy_source_url_for_country(url, out, sizeof(out));
+    CHECK(strcmp(out, url) == 0, "geonode existing country untouched");
+
+    /* hproxy API: country appended so the API itself filters. */
+    url = "https://hproxy.com/api/proxy-list?format=json";
+    proxy_source_url_for_country(url, out, sizeof(out));
+    CHECK(strstr(out, "format=json") != NULL && strstr(out, "country=US") != NULL,
+          "hproxy country appended");
+    url = "https://hproxy.com/api/proxy-list?format=json&country=US";
+    proxy_source_url_for_country(url, out, sizeof(out));
+    CHECK(strcmp(out, url) == 0, "hproxy existing country untouched");
 
     /* A source with no country parameter is left unchanged. */
     url = "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt";
     proxy_source_url_for_country(url, out, sizeof(out));
     CHECK(strcmp(out, url) == 0, "non-country source unchanged under allow-list");
+
+    /* proxy-list.download: country appended (and not duplicated). */
+    url = "https://www.proxy-list.download/api/v1/get?type=http";
+    proxy_source_url_for_country(url, out, sizeof(out));
+    CHECK(strstr(out, "type=http") != NULL && strstr(out, "country=US") != NULL,
+          "proxy-list.download country appended");
+    url = "https://www.proxy-list.download/api/v1/get?type=http&country=US";
+    proxy_source_url_for_country(url, out, sizeof(out));
+    CHECK(strcmp(out, url) == 0, "proxy-list.download existing country untouched");
 
     /* Clearing the allow-list restores pass-through. */
     proxy_set_only_country("");

@@ -26,8 +26,8 @@
 
 /* Wall-clock budget for the startup proxy bootstrap (non-direct mode, empty
  * proxies.txt). Bounded so a dead/slow provider set cannot hang startup; the
- * maintainer thread keeps refilling afterwards. */
-#define PROXY_BOOTSTRAP_BUDGET_SEC 120
+ * maintainer thread keeps refilling afterwards even if bootstrap finds 0. */
+#define PROXY_BOOTSTRAP_BUDGET_SEC 180
 
 static void usage(const char *prog) {
     fprintf(stderr,
@@ -349,12 +349,10 @@ int main(int argc, char **argv) {
             }
             log_info("No usable proxies in %s; bootstrapping from providers...",
                      EAPP_PROXY_FILE);
-            if (proxy_pool_bootstrap(&pool, PROXY_BOOTSTRAP_BUDGET_SEC) <= 0) {
-                log_error("No usable proxies after bootstrap (offline, or the "
-                          "country allow-list emptied the pool); giving up");
-                registry_free(&reg);
-                return 1;
-            }
+            if (proxy_pool_bootstrap(&pool, PROXY_BOOTSTRAP_BUDGET_SEC) <= 0)
+                log_warn("No usable proxies after bootstrap (offline or all "
+                         "candidates filtered); running idle and retrying in "
+                         "background");
             bootstrapped = 1;
         }
         /* Spread workers randomly so no single host gets hammered. */

@@ -908,12 +908,12 @@ static void *proxy_maintainer(void *arg) {
                 memset(&cand, 0, sizeof(cand));
                 int got = proxy_pool_fetch_api_sources(&cand);
                 static int seq = 0;
-                if (++seq % 5 == 0)
+                if (alive == 0 || ++seq % 5 == 0)
                     got += proxy_pool_fetch_sources(&cand);
                 if (got > 0) {
-                    size_t cap = proxy_only_country_active() ? 3000 : 4500;
+                    size_t cap = proxy_only_country_active() ? 12000 : 4500;
                     if (cand.count > cap) cand.count = cap;
-                    proxy_pool_test_all(&cand, 160, 8, 0, 0);
+                    proxy_pool_test_all(&cand, 128, 8, 0, 0);
                     proxy_pool_filter_countries(&cand);
                     if (daemon_shutting_down()) {
                         proxy_pool_free(&cand);

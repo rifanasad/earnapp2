@@ -362,16 +362,18 @@ int  proxy_pool_test_all(proxy_pool_t *pool, int workers, int timeout_sec,
 int  proxy_pool_filter_countries(proxy_pool_t *pool);
 int  proxy_pool_rank_and_save(proxy_pool_t *pool, int keep_max);
 /* Bootstrap the pool from providers when proxies.txt is empty/missing: fetch
- * API+raw sources (country-aware when an allow-list is set), cap candidates,
- * liveness-test bounded by a budget_sec wall-clock deadline, geo-filter, and
- * persist survivors to EAPP_PROXY_FILE. Returns the usable (alive) count, or 0
- * on shutdown/offline/empty. Shutdown-aware; does not exit (caller decides). */
+ * API sources (including country-scoped JSON lists when an allow-list is set)
+ * plus raw sources, cap candidates, liveness-test bounded by a budget_sec
+ * wall-clock deadline, geo-filter, and persist survivors to EAPP_PROXY_FILE.
+ * Returns the usable (alive) count, or 0 on shutdown/offline/empty.
+ * Shutdown-aware; does not exit (the caller may keep the daemon idle while the
+ * maintainer retries). */
 int  proxy_pool_bootstrap(proxy_pool_t *pool, int budget_sec);
 /* Best-effort: rewrite a proxy-source URL to request the active allow-list
- * country (proxyscrape country=, geonode filter[country]); preserves the
- * socks5/http substring fetch_worker uses for type inference. Pure and
- * reentrant: writes into out and returns it (unchanged when no allow-list or
- * the source has no country parameter). */
+ * country (proxyscrape country=all, geonode/proxy-list.download/hproxy
+ * country=); preserves the socks5/http substring fetch_worker uses for type
+ * inference. Pure and reentrant: writes into out and returns it (unchanged when
+ * no allow-list or the source has no country parameter). */
 const char *proxy_source_url_for_country(const char *url, char *out, size_t outsz);
 
 /* ===== Device status (NEW — the earning gate) =====

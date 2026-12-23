@@ -239,7 +239,11 @@ static int fetch_single_source(const char *url, proxy_type_t type, proxy_pool_t 
 typedef enum {
     API_TIPROUTER = 0,
     API_HPROXY,
-    API_IMTAQIN
+    API_IMTAQIN,
+    API_PROXIFLY,
+    API_PROXYSCRAPE,
+    API_THORDATA,
+    API_PROXMINT
 } api_kind_t;
 
 static const struct {
@@ -249,6 +253,10 @@ static const struct {
     {"https://tiprouter.my.id/api/proxies?page=1&limit=10000", API_TIPROUTER},
     {"https://hproxy.com/api/proxy-list?format=json", API_HPROXY},
     {"https://imtaqin.id/api/proxies", API_IMTAQIN},
+    /* Country-scoped JSON lists (proxifly, ProxyScrape, plus Thordata and
+     * proxmint metadata) are fetched by fetch_country_api_sources() when an
+     * allow-list is active; their entries carry country/protocol metadata so
+     * unusable exits never consume probe slots. */
     {NULL, API_TIPROUTER}
 };
 
@@ -434,7 +442,8 @@ int proxy_only_country_active(void) {
 }
 
 /* Best-effort country targeting for source URLs. When an allow-list is active,
- * rewrite the two source families that accept a country filter so the fetch
+ * rewrite the source families that accept a country filter (proxyscrape
+ * country=all, geonode/proxy-list.download/hproxy country=) so the fetch
  * itself requests that country (fewer irrelevant candidates). Pure and
  * reentrant: writes into out and returns it. The socks5/http substring used by
  * fetch_worker for type inference is preserved. A wrong guess only zeroes that
@@ -455,8 +464,22 @@ const char *proxy_source_url_for_country(const char *url, char *out, size_t outs
         if (n < 0 || (size_t)n >= outsz) snprintf(out, outsz, "%s", url);
         return out;
     }
-    if (strstr(url, "proxylist.geonode.com/api/proxy-list")) {
-        int n = snprintf(out, outsz, "%s&filter[country]=%s", url, g_only_country);
+    if (strstr(url, "proxylist.geonode.com/api/proxy-list") &&
+        !strstr(url, "country=")) {
+        /* geonode's country filter is `country=CC`; `filter[country]` is
+         * silently ignored and returns every country. */
+        int n = snprintf(out, outsz, "%s&country=%s", url, g_only_country);
+        if (n < 0 || (size_t)n >= outsz) snprintf(out, outsz, "%s", url);
+        return out;
+    }
+    if (strstr(url, "proxy-list.download/api/v1/get") &&
+        !strstr(url, "country=")) {
+        int n = snprintf(out, outsz, "%s&country=%s", url, g_only_country);
+        if (n < 0 || (size_t)n >= outsz) snprintf(out, outsz, "%s", url);
+        return out;
+    }
+    if (strstr(url, "hproxy.com/api/proxy-list") && !strstr(url, "country=")) {
+        int n = snprintf(out, outsz, "%s&country=%s", url, g_only_country);
         if (n < 0 || (size_t)n >= outsz) snprintf(out, outsz, "%s", url);
         return out;
     }
@@ -473,9 +496,11 @@ int proxy_country_blocked(const char *cc) {
     return 0;
 }
 
-static int is_socks_proto(const char *p) {
+/* Match SOCKS5 only: SOCKS4 entries cannot be driven by socks5_handshake
+ * and would just fail every probe. */
+static int is_socks5_proto(const char *p) {
     if (!p) return 0;
-    return strncmp(p, "socks", 5) == 0 || strncmp(p, "SOCKS", 5) == 0;
+    return strncasecmp(p, "socks5", 6) == 0;
 }
 
 static int api_add_items(proxy_pool_t *pool, pthread_mutex_t *mutex,
@@ -492,6 +517,10 @@ static int api_add_items(proxy_pool_t *pool, pthread_mutex_t *mutex,
         const char *cc = json_get_string(it, "country_code");
         if (!cc || !cc[0]) cc = json_get_string(it, "countryCode");
         if (!cc || !cc[0]) cc = json_get_string(it, "country");
+        if ((!cc || !cc[0]) && kind == API_PROXIFLY) {
+            json_value_t *geo = json_get_object(it, "geolocation");
+            if (geo) cc = json_get_string(geo, "country");
+        }
         /* EarnApp suspends whole regions: no point validating an exit IP from
          * a country where the product is unavailable or restricted. */
         if (cc && cc[0] && proxy_country_blocked(cc)) continue;
@@ -505,6 +534,9 @@ static int api_add_items(proxy_pool_t *pool, pthread_mutex_t *mutex,
 
         if (kind == API_HPROXY) {
             if (json_get_bool(it, "is_datacenter")) continue;
+            /* hproxy probes TLS interception: an intercepted exit presents a
+             * forged certificate and can never pass our CA-verified probe. */
+            if (json_get_bool(it, "tls_intercepted")) continue;
             const char *st = json_get_string(it, "status");
             if (!st || strcmp(st, "alive") != 0) continue;
             json_value_t *protos = json_get_array(it, "protocols");
@@ -514,7 +546,7 @@ static int api_add_items(proxy_pool_t *pool, pthread_mutex_t *mutex,
                 if (!pr || pr->type != JSON_STRING) continue;
                 if (!strcmp(pr->u.str_val, "http") || !strcmp(pr->u.str_val, "https"))
                     has_http = 1;
-                else if (is_socks_proto(pr->u.str_val))
+                else if (is_socks5_proto(pr->u.str_val))
                     has_socks = 1;
             }
             if (has_http) type = PROXY_HTTP;
@@ -525,13 +557,25 @@ static int api_add_items(proxy_pool_t *pool, pthread_mutex_t *mutex,
              * earning; skip them outright. */
             const char *anon = json_get_string(it, "anonymity");
             if (anon && strcmp(anon, "transparent") == 0) continue;
-            if (!json_get_bool(it, "https") && !is_socks_proto(json_get_string(it, "protocol")))
+            const char *proto = json_get_string(it, "protocol");
+            if (!json_get_bool(it, "https") && !is_socks5_proto(proto))
                 continue;
-            if (is_socks_proto(json_get_string(it, "protocol")))
+            if (is_socks5_proto(proto))
                 type = PROXY_SOCKS5;
-        } else { /* tiprouter */
-            if (is_socks_proto(json_get_string(it, "protocol")))
-                type = PROXY_SOCKS5;
+        } else if (kind == API_THORDATA) {
+            /* Thordata tags datacenter exits outright; skip them so probes
+             * focus on residential/unknown candidates. */
+            const char *ipt = json_get_string(it, "ip_type");
+            if (ipt && strcasecmp(ipt, "datacenter") == 0) continue;
+            const char *proto = json_get_string(it, "type");
+            if (is_socks5_proto(proto)) type = PROXY_SOCKS5;
+            else if (proto && strncasecmp(proto, "http", 4) == 0) type = PROXY_HTTP;
+            else continue;
+        } else { /* tiprouter, proxifly, proxyscrape repo, proxmint */
+            const char *proto = json_get_string(it, "protocol");
+            if (is_socks5_proto(proto)) type = PROXY_SOCKS5;
+            else if (proto && strncasecmp(proto, "http", 4) == 0) type = PROXY_HTTP;
+            else continue;
         }
 
         pthread_mutex_lock(mutex);
@@ -548,14 +592,17 @@ static int fetch_api_source(const char *url, api_kind_t kind,
     buf_t body;
     if (buf_init(&body, 1 << 20) != 0) return 0;
 
+    char curl_url[768];
+    const char *fetch_url = proxy_source_url_for_country(url, curl_url,
+                                                         sizeof(curl_url));
     int added = 0;
-    if (http_get_body(url, &body) == 0) {
-        log_info("API %s: body %zu bytes", url, body.len);
+    if (http_get_body(fetch_url, &body) == 0) {
+        log_info("API %s: body %zu bytes", fetch_url, body.len);
         char snippet[128];
         size_t sn = body.len < 120 ? body.len : 120;
         memcpy(snippet, body.data, sn);
         snippet[sn] = '\0';
-        log_info("API %s: head=%s", url, snippet);
+        log_info("API %s: head=%s", fetch_url, snippet);
         char *txt = malloc(body.len + 1);
         if (txt) {
             memcpy(txt, body.data, body.len);
@@ -569,32 +616,67 @@ static int fetch_api_source(const char *url, api_kind_t kind,
                     arr = json_get_array(root, "items");
                 else
                     arr = json_get_array(root, "proxies");
-                log_info("API %s: root=%d arr=%zu", url, root->type,
+                log_info("API %s: root=%d arr=%zu", fetch_url, root->type,
                          arr ? json_array_size(arr) : 0);
                 if (arr) api_add_items(pool, mutex, arr, kind, &added);
                 json_free(root);
             } else {
-                log_warn("API %s: JSON parse failed", url);
+                log_warn("API %s: JSON parse failed", fetch_url);
             }
             free(txt);
         }
     }
     buf_free(&body);
-    log_info("API source %s: +%d candidates", url, added);
+    log_info("API source %s: +%d candidates", fetch_url, added);
     return added;
+}
+
+static int fetch_country_api_sources(proxy_pool_t *pool, pthread_mutex_t *mutex) {
+    if (!proxy_only_country_active() || daemon_shutting_down()) return 0;
+    char lower[3] = { g_only_country[0], g_only_country[1], '\0' };
+    for (int i = 0; lower[i]; i++) {
+        if (lower[i] >= 'A' && lower[i] <= 'Z') lower[i] += 'a' - 'A';
+    }
+    char url[512];
+    int total = 0;
+    int n = snprintf(url, sizeof(url),
+        "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/countries/%s/data.json",
+        g_only_country);
+    if (n > 0 && (size_t)n < sizeof(url) && !daemon_shutting_down())
+        total += fetch_api_source(url, API_PROXIFLY, pool, mutex);
+    n = snprintf(url, sizeof(url),
+        "https://raw.githubusercontent.com/ProxyScrape/free-proxy-list/main/proxies/countries/%s/data.json",
+        lower);
+    if (n > 0 && (size_t)n < sizeof(url) && !daemon_shutting_down())
+        total += fetch_api_source(url, API_PROXYSCRAPE, pool, mutex);
+    if (!daemon_shutting_down())
+        total += fetch_api_source(
+            "https://raw.githubusercontent.com/Thordata/awesome-free-proxy-list/main/proxies/json/all.json",
+            API_THORDATA, pool, mutex);
+    if (!daemon_shutting_down())
+        total += fetch_api_source(
+            "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/all.json",
+            API_PROXMINT, pool, mutex);
+    return total;
 }
 
 int proxy_pool_fetch_api_sources(proxy_pool_t *pool) {
     pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
     int total = 0;
+    size_t sources = 0;
     for (size_t i = 0; proxy_api_sources[i].url; i++) {
         if (daemon_shutting_down()) break;
         total += fetch_api_source(proxy_api_sources[i].url, proxy_api_sources[i].kind,
                                   pool, &mutex);
+        sources++;
+    }
+    if (!daemon_shutting_down()) {
+        int extra = fetch_country_api_sources(pool, &mutex);
+        total += extra;
+        if (proxy_only_country_active()) sources += 4;
     }
     pthread_mutex_destroy(&mutex);
-    log_info("Fetched %d candidates from %zu JSON API sources", total,
-             sizeof(proxy_api_sources) / sizeof(proxy_api_sources[0]) - 1);
+    log_info("Fetched %d candidates from %zu JSON API sources", total, sources);
     return total;
 }
 
@@ -605,6 +687,11 @@ static void *fetch_worker(void *arg) {
         if (daemon_shutting_down()) break;
         char curl[640];
         const char *url = proxy_source_url_for_country(proxy_sources[i], curl, sizeof(curl));
+        /* Under a country allow-list, skip global lists that ignore the
+         * country parameter: their US fraction is tiny and they would crowd
+         * country-targeted candidates out of the probe budget. */
+        if (proxy_only_country_active() && strcmp(url, proxy_sources[i]) == 0)
+            continue;
         proxy_type_t type = (strstr(url, "socks5") != NULL) ? PROXY_SOCKS5 : PROXY_HTTP;
         added += fetch_single_source(url, type, args->pool, args->mutex);
     }
@@ -810,7 +897,7 @@ static void *test_worker(void *arg) {
     return NULL;
 }
 
-#define PROXY_TEST_MAX_WORKERS 32
+#define PROXY_TEST_MAX_WORKERS 128
 
 int proxy_pool_test_all(proxy_pool_t *pool, int workers, int timeout_sec, int sample,
                         uint64_t deadline_ms) {
@@ -1196,7 +1283,7 @@ int proxy_pool_rank_and_save(proxy_pool_t *pool, int keep_max) {
     return kept;
 }
 
-#define PROXY_BOOTSTRAP_MAX_CANDIDATES 3000
+#define PROXY_BOOTSTRAP_MAX_CANDIDATES 12000
 
 /* Bootstrap the pool from providers when proxies.txt is empty/missing. Bounded
  * by budget_sec wall-clock and shutdown-aware. Fetches API+raw sources
@@ -1221,7 +1308,7 @@ int proxy_pool_bootstrap(proxy_pool_t *pool, int budget_sec) {
 
     /* Always liveness-test (deadline-bounded); the post-join sweep marks any
      * proxy not actually probed dead so nothing unvalidated is persisted. */
-    proxy_pool_test_all(pool, 32, 8, 0, deadline);
+    proxy_pool_test_all(pool, PROXY_TEST_MAX_WORKERS, 8, 0, deadline);
     if (daemon_shutting_down()) return 0;
 
     /* Single geo-filter authority for the bootstrap; main() must not re-filter
