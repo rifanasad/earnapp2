@@ -91,10 +91,8 @@ static int reg_giveup(void) {
     return atomic_load_explicit(&g_reg_giveup, memory_order_relaxed);
 }
 
-static void reg_rate_wait(void) {
-    /* Pause behind any global 429 cooldown first (shutdown-aware slices) before
-     * reserving an individual slot — otherwise workers reserve slots during the
-     * cooldown and stampede the instant it lifts. */
+/* Pause behind any active global 429 cooldown (shutdown-aware slices). */
+static void reg_wait_cooldown(void) {
     for (;;) {
         uint64_t now = time_ms();
         uint64_t cd = atomic_load_explicit(&g_reg_cooldown_until_ms, memory_order_relaxed);
@@ -103,6 +101,13 @@ static void reg_rate_wait(void) {
         if (wait > 500) wait = 500;
         if (reg_sleep_ms((long)wait)) return;
     }
+}
+
+static void reg_rate_wait(void) {
+    /* Pause behind any global 429 cooldown first (shutdown-aware slices) before
+     * reserving an individual slot — otherwise workers reserve slots during the
+     * cooldown and stampede the instant it lifts. */
+    reg_wait_cooldown();
     pthread_mutex_lock(&g_reg_gate_mu);
     uint64_t now = time_ms();
     uint64_t slot = (now > g_reg_next_slot_ms) ? now : g_reg_next_slot_ms;
@@ -299,40 +304,129 @@ int node_is_linked(const char *uuid, char *user_out, size_t user_len) {
     return linked;
 }
 
-/* Poll the -n run's new uuids until they are all linked to the account. Every
- * check goes through the registration rate gate (serial, paced, and behind any
- * active 429 cooldown) so we never stampede the control plane; already-linked
- * uuids are skipped on later passes, so the cost drops as the user links them.
- * A check that errors (-1) is treated as "unknown" and simply retried on the
- * next pass — never assumed unlinked. Returns 0 when all are linked, -1 on
- * shutdown (Ctrl-C). */
-int registration_wait_linked(char **uuids, int n) {
+/* ---- Linked-node registry invariant ----
+ * nodes.txt must contain ONLY nodes confirmed linked to an EarnApp account.
+ * Registration only appends claim URLs to wait_for_linked.txt; a uuid is moved
+ * into the registry the moment /is_linked reports it linked. */
+static int claim_url_uuid(const char *line, size_t len, char *out, size_t out_sz) {
+    static const char PREFIX[] = "https://earnapp.com/r/";
+    const size_t plen = sizeof(PREFIX) - 1;
+    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) len--;
+    if (len <= plen || memcmp(line, PREFIX, plen) != 0) return 0;
+    size_t ulen = len - plen;
+    if (ulen == 0 || ulen >= out_sz) return 0;
+    memcpy(out, line + plen, ulen);
+    out[ulen] = '\0';
+    return 1;
+}
+
+/* Drop the pending claim URL for `uuid` from wait_for_linked.txt (no-op when the
+ * file or line is absent). Called only after the uuid was persisted in the
+ * linked-node registry. */
+static int pending_urls_remove_uuid(const char *uuid) {
+    char *data = NULL;
+    size_t len = 0;
+    if (file_read_all(EAPP_WAIT_LINKED_FILE, &data, &len) != 0) return 0;
+    if (!data) return 0;
+    buf_t out;
+    if (buf_init(&out, len + 1) != 0) { free(data); return -1; }
+    int removed = 0;
+    size_t off = 0;
+    while (off < len) {
+        const char *line = data + off;
+        const char *nl = memchr(line, '\n', len - off);
+        size_t llen = nl ? (size_t)(nl - line) : (len - off);
+        char u[EAPP_MAX_UUID];
+        if (claim_url_uuid(line, llen, u, sizeof u) && strcmp(u, uuid) == 0) {
+            removed = 1;
+        } else if (llen > 0) {
+            if (buf_append(&out, line, llen) != 0 ||
+                buf_append(&out, "\n", 1) != 0) {
+                buf_free(&out);
+                free(data);
+                return -1;
+            }
+        }
+        if (!nl) break;
+        off += llen + 1;
+    }
+    free(data);
+    int rc = 0;
+    if (removed && file_write_all(EAPP_WAIT_LINKED_FILE,
+                                  out.data ? out.data : "", out.len) != 0)
+        rc = -1;
+    buf_free(&out);
+    return rc;
+}
+
+int registration_promote_linked(const char *uuid) {
+    if (!uuid || !uuid[0] || strlen(uuid) >= EAPP_MAX_UUID) return -1;
+    node_registry_t reg = {0};
+    if (registry_load(EAPP_REGISTRY_FILE, &reg) != 0) {
+        log_warn("Cannot load %s while promoting linked node %s",
+                 EAPP_REGISTRY_FILE, uuid);
+        registry_free(&reg);
+        return -1;
+    }
+    int rc = registry_add(&reg, uuid);
+    if (rc == 0) rc = registry_save(EAPP_REGISTRY_FILE, &reg);
+    registry_free(&reg);
+    if (rc != 0) return -1;
+    if (pending_urls_remove_uuid(uuid) != 0)
+        log_warn("Linked node %s saved to %s, but removing its pending URL from %s failed",
+                 uuid, EAPP_REGISTRY_FILE, EAPP_WAIT_LINKED_FILE);
+    return 0;
+}
+
+/* One link query with 250ms spacing between calls (same cadence as the startup
+ * link gate) and a single retry after a short pause when the API errors. */
+static int link_query_paced(const char *uuid, int *did_call) {
+    if (*did_call && reg_sleep_ms(250)) return -1;
+    *did_call = 1;
+    int st = node_is_linked(uuid, NULL, 0);
+    if (st < 0 && !daemon_shutting_down() && reg_sleep_ms(1000) == 0)
+        st = node_is_linked(uuid, NULL, 0);
+    return st;
+}
+
+/* Poll the -n run's uuids (pending + new) until `goal` of them are linked.
+ * Checks are serial with 250ms spacing (same polite cadence as the startup
+ * link gate) and pause behind any active registration 429 cooldown;
+ * already-linked uuids are skipped on later passes, so the cost drops as the
+ * user links them. A node is promoted into nodes.txt ONLY when /is_linked
+ * confirms it (1); a check that errors (-1) is treated as unknown and retried
+ * on the next pass. Returns 0 when goal is reached, -1 on shutdown (Ctrl-C). */
+int registration_wait_linked(char **uuids, int n, int goal) {
     if (!uuids || n <= 0) return 0;
+    if (goal <= 0 || goal > n) goal = n;
     char *linked = calloc((size_t)n, 1);
     if (!linked) return -1;
-    int all_linked = 0;
-    while (!daemon_shutting_down()) {
-        all_linked = 1;
-        int linked_count = 0;
-        for (int i = 0; i < n; i++) {
-            if (linked[i]) { linked_count++; continue; }
-            all_linked = 0;
-            reg_rate_wait();                 /* serial pacing + 429 cooldown */
+    int done = 0, did_query = 0;
+    while (!daemon_shutting_down() && done < goal) {
+        for (int i = 0; i < n && done < goal; i++) {
+            if (linked[i]) continue;
+            reg_wait_cooldown();
             if (daemon_shutting_down()) break;
-            int st = node_is_linked(uuids[i], NULL, 0);
+            int st = link_query_paced(uuids[i], &did_query);
             if (st == 1) {
-                linked[i] = 1;
-                linked_count++;
-                log_info("Node linked (%d/%d): %s", linked_count, n, uuids[i]);
+                if (registration_promote_linked(uuids[i]) == 0) {
+                    linked[i] = 1;
+                    done++;
+                    log_info("Node linked (%d/%d): %s", done, goal, uuids[i]);
+                } else {
+                    log_warn("Node %s is linked but could not be saved to %s; retrying",
+                             uuids[i], EAPP_REGISTRY_FILE);
+                }
             }
             /* st == 0 (not yet linked) or -1 (unknown): re-check next pass. */
         }
-        if (all_linked || daemon_shutting_down()) break;
+        if (done >= goal || daemon_shutting_down()) break;
         if (reg_sleep_ms(5000)) break;       /* inter-pass pause, Ctrl-C aware */
     }
     free(linked);
-    if (all_linked && !daemon_shutting_down()) {
-        log_info("All %d nodes are linked.", n);
+    if (done >= goal && !daemon_shutting_down()) {
+        if (goal == n) log_info("All %d nodes are linked.", n);
+        else log_info("%d requested node(s) are linked.", goal);
         return 0;
     }
     return -1;
@@ -450,7 +544,6 @@ typedef struct {
     int *successes;
     atomic_int *claimed;      /* reserved registration slots (anti-overshoot) */
     pthread_mutex_t *mutex;
-    node_registry_t *registry;
 } reg_daemon_args_t;
 
 static void *reg_worker(void *arg) {
@@ -492,8 +585,9 @@ static void *reg_worker(void *arg) {
         pthread_mutex_lock(args->mutex);
         if (ret == 0) {
             (*args->successes)++;
-            registry_add(args->registry, uuid);
-            file_append_line(EAPP_NEW_NODE_URLS_FILE, url);
+            /* Registration only appends the pending claim URL; the uuid is
+             * promoted to nodes.txt later, ONLY once /is_linked confirms it. */
+            file_append_line(EAPP_WAIT_LINKED_FILE, url);
             log_debug("Daemon: registered %s (%d/%d)", uuid,
                       *args->successes, args->target_nodes);
         } else {
@@ -520,57 +614,41 @@ static void *reg_worker(void *arg) {
     return NULL;
 }
 
-int registration_daemon(int target_nodes, int max_workers) {
-    log_debug("Starting registration daemon: target=%d, workers=%d", target_nodes, max_workers);
+/* Register exactly `count` fresh nodes and append each claim URL to
+ * wait_for_linked.txt. nodes.txt is never touched here: a uuid enters the
+ * linked registry only after /is_linked confirms it in registration_wait_linked
+ * (or the startup link gate prunes confirmed-unlinked entries). */
+int registration_daemon(int count, int max_workers) {
+    if (count <= 0) return 0;
+    log_debug("Starting registration daemon: count=%d, workers=%d", count, max_workers);
 
-    node_registry_t registry = {0};
-    if (registry_load(EAPP_REGISTRY_FILE, &registry) != 0) {
-        log_error("registration_daemon: cannot load registry");
-        return -1;
-    }
-
-    int existing = 0;
-    for (size_t i = 0; i < registry.count; i++) {
-        if (registry.nodes[i].active) existing++;
-    }
-    log_debug("Existing active nodes: %d", existing);
-
-    if (existing >= target_nodes) {
-        log_info("Already have enough nodes (%d >= %d)", existing, target_nodes);
-        registry_free(&registry);
-        return 0;
-    }
-
-    int remaining = target_nodes - existing;
     int failures = 0;
     int successes = 0;
-    atomic_int claimed = 0;   /* reserved slots; caps total registrations at remaining */
+    atomic_int claimed = 0;   /* reserved slots; caps total registrations at count */
     pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 
     int workers = max_workers;
-    if (workers > remaining) workers = remaining;
+    if (workers > count) workers = count;
     if (workers <= 0) workers = 1;
     if (workers > 8) workers = 8;  /* spacing is enforced by the global gate */
-    if (remaining > 3 && workers > remaining / 2 + 1)
-        workers = remaining / 2 + 1;
+    if (count > 3 && workers > count / 2 + 1)
+        workers = count / 2 + 1;
 
     pthread_t *threads = calloc((size_t)workers, sizeof(pthread_t));
     reg_daemon_args_t *args = calloc((size_t)workers, sizeof(reg_daemon_args_t));
     if (!threads || !args) {
         free(threads); free(args);
-        registry_free(&registry);
         return -1;
     }
 
     int started = 0;
     for (int i = 0; i < workers; i++) {
-        args[i].target_nodes = remaining;
-        args[i].max_failures = (remaining >= 10) ? remaining * 2 : 10;
+        args[i].target_nodes = count;
+        args[i].max_failures = (count >= 10) ? count * 2 : 10;
         args[i].failures = &failures;
         args[i].successes = &successes;
         args[i].claimed = &claimed;
         args[i].mutex = &mutex;
-        args[i].registry = &registry;
         if (pthread_create(&threads[i], NULL, reg_worker, &args[i]) == 0)
             started++;
         else
@@ -581,115 +659,11 @@ int registration_daemon(int target_nodes, int max_workers) {
         pthread_join(threads[i], NULL);
     }
 
-    if (registry_save(EAPP_REGISTRY_FILE, &registry) != 0)
-        log_error("registration_daemon: failed to save registry");
-
     log_debug("Registration daemon done: %d new nodes, %d failures", successes, failures);
 
     free(threads);
     free(args);
     pthread_mutex_destroy(&mutex);
-    registry_free(&registry);
-
-    return (successes > 0) ? 0 : -1;
-}
-
-/* ===== Parallel Registration ===== */
-
-typedef struct {
-    int target;
-    int max_attempts;
-    int *attempts;
-    int *successes;
-    int *failed;
-    pthread_mutex_t *mutex;
-    node_registry_t *registry;
-} reg_parallel_args_t;
-
-static void *reg_parallel_worker(void *arg) {
-    reg_parallel_args_t *args = (reg_parallel_args_t*)arg;
-
-    while (!daemon_shutting_down()) {
-        pthread_mutex_lock(args->mutex);
-        if (*args->successes >= args->target || *args->attempts >= args->max_attempts) {
-            pthread_mutex_unlock(args->mutex);
-            break;
-        }
-        (*args->attempts)++;
-        int my_num = *args->attempts;
-        pthread_mutex_unlock(args->mutex);
-
-        char *uuid = generate_uuid();
-        if (!uuid) { reg_sleep_ms(500); continue; }
-        char url[512];
-
-        int ret = register_node(uuid, PROXY_HTTP, NULL, 0, url, sizeof(url));
-
-        pthread_mutex_lock(args->mutex);
-        if (ret == 0) {
-            (*args->successes)++;
-            registry_add(args->registry, uuid);
-            file_append_line(EAPP_NEW_NODE_URLS_FILE, url);
-            log_info("Parallel[%d]: registered %s (%d/%d)", my_num, uuid,
-                     *args->successes, args->target);
-        } else {
-            (*args->failed)++;
-            log_warn("Parallel[%d]: registration failed", my_num);
-        }
-        pthread_mutex_unlock(args->mutex);
-
-        free(uuid);
-    }
-
-    return NULL;
-}
-
-int registration_parallel(int target_nodes, int workers) {
-    if (target_nodes <= 0) return -1;
-    log_info("Starting parallel registration: target=%d, workers=%d", target_nodes, workers);
-
-    node_registry_t registry = {0};
-    if (registry_load(EAPP_REGISTRY_FILE, &registry) != 0) return -1;
-
-    int attempts = 0, successes = 0, failed = 0;
-    int max_attempts = target_nodes * 3 + 10;
-    pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
-
-    if (workers > target_nodes) workers = target_nodes;
-    if (workers <= 0) workers = 1;
-    if (workers > 8) workers = 8;
-
-    pthread_t *threads = calloc((size_t)workers, sizeof(pthread_t));
-    reg_parallel_args_t *args = calloc((size_t)workers, sizeof(reg_parallel_args_t));
-    if (!threads || !args) {
-        free(threads); free(args);
-        registry_free(&registry);
-        return -1;
-    }
-    int started = 0;
-    for (int i = 0; i < workers; i++) {
-        args[i].target = target_nodes;
-        args[i].max_attempts = max_attempts;
-        args[i].attempts = &attempts;
-        args[i].successes = &successes;
-        args[i].failed = &failed;
-        args[i].mutex = &mutex;
-        args[i].registry = &registry;
-        if (pthread_create(&threads[i], NULL, reg_parallel_worker, &args[i]) == 0)
-            started++;
-        else
-            break;
-    }
-
-    for (int i = 0; i < started; i++) pthread_join(threads[i], NULL);
-
-    if (registry_save(EAPP_REGISTRY_FILE, &registry) != 0)
-        log_error("registration_parallel: failed to save registry");
-
-    free(threads);
-    free(args);
-    pthread_mutex_destroy(&mutex);
-    registry_free(&registry);
 
     return (successes > 0) ? 0 : -1;
 }

@@ -1,8 +1,9 @@
 /* main.c — CLI entry: register nodes, run the peer daemon.
  *
  * Flags (kept compatible with the old daemon so existing service units work):
- *   -n N, --new N     register N NEW nodes (adds devices), print their claim
- *                     URLs, and exit; run the daemon separately (no -n) to start
+ *   -n N, --new N     ensure N unlinked nodes: reuse pending claim URLs from
+ *                     wait_for_linked.txt, register only the shortfall, print
+ *                     claim URLs, wait until linked, then exit
  *   -c CC, --country CC  allow-list a single ISO 3166-1 alpha-2 country, e.g. -c US
  *   --direct          run without a proxy (home IP) — disabled by default here
  *
@@ -30,8 +31,9 @@
 static void usage(const char *prog) {
     fprintf(stderr,
         "Usage: %s [options]\n"
-        "  -n N, --new N      register N new nodes (registration only: prints claim\n"
-        "                     URLs, waits until they are linked, then exits)\n"
+        "  -n N, --new N      ensure N unlinked nodes (show pending URLs from\n"
+        "                     wait_for_linked.txt, register only the shortfall,\n"
+        "                     wait until linked, then exit)\n"
         "  -c CC, --country CC  only accept exits from this ISO country (e.g. US)\n"
         "  --direct           use home IP directly (no proxy)\n"
         "  -nf, --nodes-file P   nodes file path (default ~/.earnapp/nodes.txt)\n"
@@ -55,17 +57,16 @@ static int parse_positive_int(const char *s, int *out) {
     return 0;
 }
 
-/* Extract the uuids of nodes registered during THIS -n run. Claim URLs are
- * appended to new_node_urls.txt (one "https://earnapp.com/r/<uuid>" line per
- * success), so the bytes after `prev_size` are exactly this run's additions —
- * robust across re-runs and partial rounds (no tail-N guessing). Returns a
- * malloc'd array of malloc'd uuid strings (caller frees both); *out_n is the
- * count (0 => NULL). */
+/* Parse claim URLs ("https://earnapp.com/r/<uuid>", one per line) from the
+ * wait_for_linked.txt bytes starting at `prev_size` (0 = all pending URLs;
+ * current size = this run's additions). Used both to reuse pending unlinked
+ * nodes on -n and to identify urls registered in THIS run. Returns a malloc'd
+ * array of malloc'd uuid strings (caller frees both); *out_n is count (0=>NULL). */
 static char **collect_new_node_uuids(long prev_size, int *out_n) {
     *out_n = 0;
     char *data = NULL;
     size_t len = 0;
-    if (file_read_all(EAPP_NEW_NODE_URLS_FILE, &data, &len) != 0) return NULL;
+    if (file_read_all(EAPP_WAIT_LINKED_FILE, &data, &len) != 0) return NULL;
     if ((long)len <= prev_size) { free(data); return NULL; }
 
     static const char PREFIX[] = "https://earnapp.com/r/";
@@ -102,6 +103,23 @@ static char **collect_new_node_uuids(long prev_size, int *out_n) {
     free(data);
     *out_n = n;
     return uuids;
+}
+
+static int cmp_str_ptr(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+/* Drop duplicate uuids in place (sorts the array). Frees duplicates; returns
+ * the new count. Used so one linked uuid cannot satisfy more than one -n slot. */
+static int dedupe_uuids(char **uuids, int n) {
+    if (!uuids || n <= 1) return n;
+    qsort(uuids, (size_t)n, sizeof(*uuids), cmp_str_ptr);
+    int w = 1;
+    for (int i = 1; i < n; i++) {
+        if (strcmp(uuids[i], uuids[w - 1]) == 0) free(uuids[i]);
+        else uuids[w++] = uuids[i];
+    }
+    return w;
 }
 
 int main(int argc, char **argv) {
@@ -200,58 +218,98 @@ int main(int argc, char **argv) {
     srand((unsigned)time(NULL) ^ (unsigned)getpid());
 
     if (new_nodes > 0) {
-        /* -n is REGISTRATION-ONLY: register N devices, print their claim URLs,
-         * wait until they are linked, then exit. Running the daemon is a
-         * separate invocation (no -n). */
-        long prev_size = 0;
+        /* -n is REGISTRATION-ONLY and reuses pending unlinked nodes.
+         * wait_for_linked.txt parks claim URLs of registered-but-unlinked
+         * nodes: show them immediately, register ONLY the shortfall so at
+         * least N unlinked nodes are available (nothing when >= N are already
+         * pending), print new claim URLs, then wait until N of them are
+         * linked. Each node is promoted from wait_for_linked.txt into nodes.txt
+         * only when /is_linked confirms it. */
         struct stat stbuf;
-        if (stat(EAPP_NEW_NODE_URLS_FILE, &stbuf) == 0 && stbuf.st_size > 0) {
+        if (stat(EAPP_WAIT_LINKED_FILE, &stbuf) == 0 && stbuf.st_size > 0) {
             /* Guarantee a newline boundary before this run appends. A legacy
              * file whose last line lacks '\n' (hand-edited / externally
              * produced; migration copies bytes verbatim) would otherwise glue
              * the first new URL onto it and silently lose that uuid. */
             char *tail = NULL;
             size_t tlen = 0;
-            if (file_read_all(EAPP_NEW_NODE_URLS_FILE, &tail, &tlen) == 0 &&
+            if (file_read_all(EAPP_WAIT_LINKED_FILE, &tail, &tlen) == 0 &&
                 tail && tlen > 0 && tail[tlen - 1] != '\n')
-                file_append_line(EAPP_NEW_NODE_URLS_FILE, "");   /* appends "\n" */
+                file_append_line(EAPP_WAIT_LINKED_FILE, "");   /* appends "\n" */
             free(tail);
-            if (stat(EAPP_NEW_NODE_URLS_FILE, &stbuf) == 0)
-                prev_size = (long)stbuf.st_size;
+        }
+        long prev_size = 0;
+        if (stat(EAPP_WAIT_LINKED_FILE, &stbuf) == 0)
+            prev_size = (long)stbuf.st_size;
+
+        int n_pending = 0;
+        char **pending_uuids = collect_new_node_uuids(0, &n_pending);
+        n_pending = dedupe_uuids(pending_uuids, n_pending);
+        if (n_pending > 0) {
+            log_info("Pending unlinked node(s) from %s (%d):",
+                     EAPP_WAIT_LINKED_FILE, n_pending);
+            for (int i = 0; i < n_pending; i++)
+                log_info("  https://earnapp.com/r/%s", pending_uuids[i]);
         }
 
-        node_registry_t tmp;
-        if (registry_load(EAPP_REGISTRY_FILE, &tmp) != 0) {
-            log_warn("Could not load %s; starting from an empty registry",
-                     EAPP_REGISTRY_FILE);
+        int shortfall = new_nodes - n_pending;
+        if (shortfall < 0) shortfall = 0;
+        if (shortfall > 0) {
+            log_info("Registering %d new node(s) to reach %d unlinked node(s)...",
+                     shortfall, new_nodes);
+            int rrc = registration_daemon(shortfall, shortfall * 3 + 6);
+            if (rrc != 0)
+                log_warn("Registration round did not complete cleanly (rc=%d); "
+                         "reporting whatever was registered", rrc);
+            if (daemon_shutting_down()) {
+                for (int i = 0; i < n_pending; i++) free(pending_uuids ? pending_uuids[i] : NULL);
+                free(pending_uuids);
+                return 0;
+            }
+        } else if (n_pending > 0) {
+            log_info("Nothing to register: %d unlinked node(s) already pending "
+                     "(requested %d).", n_pending, new_nodes);
         }
-        int existing = 0;
-        for (size_t i = 0; i < tmp.count; i++)
-            if (tmp.nodes[i].active) existing++;
-        registry_free(&tmp);
-        log_info("Registering %d new nodes on top of %d existing...", new_nodes, existing);
-        int rrc = registration_daemon(existing + new_nodes, new_nodes * 3 + 6);
-        if (rrc != 0)
-            log_warn("Registration round did not complete cleanly (rc=%d); "
-                     "reporting whatever was registered", rrc);
-        if (daemon_shutting_down()) return 0;
 
         int n_new = 0;
-        char **uuids = collect_new_node_uuids(prev_size, &n_new);
-        if (n_new <= 0) {
+        char **new_uuids = collect_new_node_uuids(prev_size, &n_new);
+        if (n_pending == 0 && n_new == 0) {
             log_error("No new nodes were registered (see warnings above).");
+            for (int i = 0; i < n_new; i++) free(new_uuids ? new_uuids[i] : NULL);
+            free(new_uuids);
+            for (int i = 0; i < n_pending; i++) free(pending_uuids ? pending_uuids[i] : NULL);
+            free(pending_uuids);
             return 1;
         }
-        log_info("Registered %d new node(s). Link each one in your EarnApp account:",
-                 n_new);
-        for (int i = 0; i < n_new; i++)
-            log_info("  https://earnapp.com/r/%s", uuids[i]);
+        if (n_new > 0) {
+            log_info("Registered %d new node(s). Link each one in your EarnApp account:",
+                     n_new);
+            for (int i = 0; i < n_new; i++)
+                log_info("  https://earnapp.com/r/%s", new_uuids[i]);
+        }
 
+        int total = n_pending + n_new;
+        char **all = calloc((size_t)total, sizeof(char *));
+        if (!all) {
+            log_error("Out of memory preparing link wait");
+            for (int i = 0; i < n_pending; i++) free(pending_uuids ? pending_uuids[i] : NULL);
+            for (int i = 0; i < n_new; i++) free(new_uuids ? new_uuids[i] : NULL);
+            free(pending_uuids);
+            free(new_uuids);
+            return 1;
+        }
+        for (int i = 0; i < n_pending; i++) all[i] = pending_uuids[i];
+        for (int i = 0; i < n_new; i++) all[n_pending + i] = new_uuids[i];
+
+        int goal = total < new_nodes ? total : new_nodes;
         log_info("Waiting for the nodes to be linked (Ctrl-C to stop)...");
-        registration_wait_linked(uuids, n_new);
+        registration_wait_linked(all, total, goal);
 
-        for (int i = 0; i < n_new; i++) free(uuids[i]);
-        free(uuids);
+        free(all);
+        for (int i = 0; i < n_pending; i++) free(pending_uuids ? pending_uuids[i] : NULL);
+        for (int i = 0; i < n_new; i++) free(new_uuids ? new_uuids[i] : NULL);
+        free(pending_uuids);
+        free(new_uuids);
         return 0;
     }
 

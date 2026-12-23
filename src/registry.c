@@ -265,7 +265,7 @@ static int g_proxy_user_provided = 0;
 const char *eapp_nodes_file(void) { return g_state_inited ? g_state_nodes : "nodes.txt"; }
 const char *eapp_proxy_file(void) { return g_state_inited ? g_state_proxy : "proxies.txt"; }
 const char *eapp_banned_file(void) { return g_state_inited ? g_state_banned : "proxies_banned.txt"; }
-const char *eapp_new_urls_file(void) { return g_state_inited ? g_state_urls : "new_node_urls.txt"; }
+const char *eapp_wait_linked_file(void) { return g_state_inited ? g_state_urls : "wait_for_linked.txt"; }
 int eapp_proxy_user_provided(void) { return g_proxy_user_provided; }
 
 /* Create the parent directory of an override path (its own dirname). */
@@ -311,7 +311,7 @@ int eapp_state_init(const char *nodes_override, const char *proxy_override) {
     }
 
     snprintf(g_state_banned, sizeof(g_state_banned), "%s/proxies_banned.txt", statedir);
-    snprintf(g_state_urls, sizeof(g_state_urls), "%s/new_node_urls.txt", statedir);
+    snprintf(g_state_urls, sizeof(g_state_urls), "%s/wait_for_linked.txt", statedir);
     g_state_inited = 1;
     return 0;
 }
@@ -332,10 +332,44 @@ static void migrate_state_file(const char *target, const char *legacy_name) {
     free(data);
 }
 
+/* Move the old state-dir new_node_urls.txt to wait_for_linked.txt (same dir).
+ * The old name was misleading: the file only parks claim URLs of registered
+ * nodes that are not linked yet, and entries leave it when promoted. */
+static void migrate_state_wait_linked_old(void) {
+    if (access(g_state_urls, F_OK) == 0) return;
+    char old[EAPP_STATE_PATH_MAX];
+    if (snprintf(old, sizeof(old), "%s", g_state_urls) >= (int)sizeof(old)) return;
+    char *slash = strrchr(old, '/');
+    if (!slash) return;
+    static const char OLD_NAME[] = "new_node_urls.txt";
+    size_t dlen = (size_t)(slash - old) + 1;
+    if (dlen + sizeof(OLD_NAME) > sizeof(old)) return;
+    memcpy(slash + 1, OLD_NAME, sizeof(OLD_NAME));
+    if (access(old, F_OK) != 0) return;
+    if (rename(old, g_state_urls) == 0) {
+        log_info("state: renamed %s -> %s", old, g_state_urls);
+        return;
+    }
+    char *data = NULL;
+    size_t len = 0;
+    if (file_read_all(old, &data, &len) != 0) return;
+    if (file_write_all(g_state_urls, data, len) == 0) {
+        unlink(old);
+        log_info("state: migrated %s -> %s", old, g_state_urls);
+    } else {
+        log_warn("state: failed to migrate %s -> %s", old, g_state_urls);
+    }
+    free(data);
+}
+
 void eapp_state_migrate_legacy(int nodes_overridden, int proxy_overridden) {
     if (!g_state_inited) return;
+    migrate_state_wait_linked_old();
     if (!nodes_overridden) migrate_state_file(g_state_nodes, "nodes.txt");
     if (!proxy_overridden) migrate_state_file(g_state_proxy, "proxies.txt");
     migrate_state_file(g_state_banned, "proxies_banned.txt");
+    migrate_state_file(g_state_urls, "wait_for_linked.txt");
+    /* Legacy CWD name from pre-rename installs; only used if neither a state-dir
+     * file nor wait_for_linked.txt exists there. */
     migrate_state_file(g_state_urls, "new_node_urls.txt");
 }

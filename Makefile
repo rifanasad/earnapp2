@@ -13,7 +13,7 @@ BIN := earnappd
 TEST_SRC := tests/test_main.c tests/mock_server.c
 TEST_OBJ := $(TEST_SRC:tests/%.c=tests/obj/%.o)
 TEST_BIN := tests/run_tests
-TEST_DEPS := obj/common.o obj/tls.o obj/ws.o obj/net.o obj/util.o obj/status.o obj/proxy.o obj/registry.o obj/config.o
+TEST_DEPS := obj/common.o obj/tls.o obj/ws.o obj/net.o obj/util.o obj/status.o obj/proxy.o obj/registry.o obj/config.o obj/registration.o
 
 TUNNEL_TEST_BIN := tests/run_tunnel_tests
 TUNNEL_TEST_OBJ := tests/obj/test_tunnel.o tests/obj/mock_server.o

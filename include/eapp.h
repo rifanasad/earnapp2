@@ -60,7 +60,10 @@
 const char *eapp_nodes_file(void);
 const char *eapp_proxy_file(void);
 const char *eapp_banned_file(void);
-const char *eapp_new_urls_file(void);
+/* Temporary parking list of registered-but-not-yet-linked claim URLs
+ * (wait_for_linked.txt). A uuid moves out of it into nodes.txt only when
+ * /is_linked confirms the node is linked. */
+const char *eapp_wait_linked_file(void);
 /* Nonzero when -pf supplied a user proxy file: never fetch/bootstrap or persist
  * proxies over it. */
 int eapp_proxy_user_provided(void);
@@ -70,14 +73,15 @@ int eapp_proxy_user_provided(void);
 int eapp_state_init(const char *nodes_override, const char *proxy_override);
 /* Copy legacy CWD-relative state files (./nodes.txt, ./proxies.txt,
  * ./proxies_banned.txt, ./new_node_urls.txt) into the default state dir, but
- * only for non-overridden paths and only when the target is missing. Call once
- * from main after eapp_state_init; never from tests/library. */
+ * only for non-overridden paths and only when the target is missing. Also moves
+ * the old state-dir new_node_urls.txt to wait_for_linked.txt. Call once from
+ * main after eapp_state_init; never from tests/library. */
 void eapp_state_migrate_legacy(int nodes_overridden, int proxy_overridden);
 
 #define EAPP_REGISTRY_FILE       eapp_nodes_file()
 #define EAPP_PROXY_FILE          eapp_proxy_file()
 #define EAPP_BANNED_FILE         eapp_banned_file()
-#define EAPP_NEW_NODE_URLS_FILE  eapp_new_urls_file()
+#define EAPP_WAIT_LINKED_FILE    eapp_wait_linked_file()
 
 #define EAPP_MAX_HOSTNAME     256
 #define EAPP_MAX_UUID         64
@@ -419,13 +423,21 @@ int config_fetch_cloud(char **json_out, size_t *len_out);
 int register_node_attempts(const char *uuid, proxy_type_t ptype, const char *phost,
                            uint16_t pport, char *url_out, size_t url_len,
                            int max_attempts);
-int registration_daemon(int target_nodes, int max_workers);
-int registration_parallel(int target_nodes, int workers);
-/* Poll node_is_linked for `n` caller-owned uuids, rate-limited through the
- * registration gate (serial, only-not-yet-linked re-checked each pass), until
- * every one is linked or shutdown. Reports "linked X/N" progress. Returns 0 when
- * all are linked, -1 on shutdown. Used by the -n registration flow. */
-int registration_wait_linked(char **uuids, int n);
+int registration_daemon(int count, int max_workers);
+/* nodes.txt is the linked-node registry: only nodes confirmed linked via
+ * /is_linked may live there. Promote one confirmed-linked uuid (add to the
+ * registry if missing, drop its pending claim URL from wait_for_linked.txt).
+ * Returns 0 if the registry was saved, -1 on error. */
+int registration_promote_linked(const char *uuid);
+/* Poll `n` caller-owned uuids (pending + newly registered) until `goal` of
+ * them are linked (goal <= n; usually min(requested, n)). Checks are serial
+ * with 250ms spacing (same polite cadence as the startup link gate) and pause
+ * behind any active registration 429 cooldown; already-linked uuids are
+ * skipped on later passes. Each node is promoted into nodes.txt ONLY when
+ * /is_linked confirms it (1); a check error (-1) is treated as unknown and
+ * retried next pass. Reports "Node linked (linked/goal): uuid". Returns 0
+ * when goal reached, -1 on shutdown (Ctrl-C). Used by the -n flow. */
+int registration_wait_linked(char **uuids, int n, int goal);
 int register_node(const char *uuid, proxy_type_t ptype, const char *phost, uint16_t pport,
                   char *url_out, size_t url_len);
 char *generate_uuid(void);

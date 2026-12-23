@@ -699,7 +699,7 @@ static int worker_try_register(worker_t *w) {
     if (reg == 0) {
         /* install_device is re-run per worker on every start; the claim URL is
          * debug-only here so earnapp.com/r/ links surface only for unlinked
-         * nodes (link gate) and genuinely new nodes (new_node_urls.txt). */
+         * nodes (link gate) and genuinely new nodes (wait_for_linked.txt). */
         log_debug("Worker %s: registered OK -> %s", w->uuid, install_url);
         return 0;
     }
@@ -1066,7 +1066,7 @@ int workers_run(node_registry_t *reg, proxy_pool_t *pool, int direct) {
     /* Heartbeats must start immediately even if the config fetch failed. */
     if (g_cfg.activity_interval_ms <= 0) g_cfg.activity_interval_ms = 600000;
 
-    int wi = 0, n_linked = 0, n_unlinked = 0, n_unknown = 0;
+    int wi = 0, n_linked = 0, n_unlinked = 0, n_unknown = 0, pruned = 0;
     for (size_t i = 0; i < reg->count; i++) {
         if (daemon_shutting_down()) break;
         if (!reg->nodes[i].active) continue;
@@ -1075,6 +1075,10 @@ int workers_run(node_registry_t *reg, proxy_pool_t *pool, int direct) {
         int link_state = node_linked_check(uuid, link_user, sizeof(link_user));
         if (link_state == 0) {
             n_unlinked++;
+            /* Invariant: nodes.txt only holds linked nodes. Drop confirmed
+             * unlinked entries (reconcile usually already removed them). */
+            reg->nodes[i].active = 0;
+            pruned++;
             log_warn("Node %s is not linked to an EarnApp account; skipping "
                      "(link it at https://earnapp.com/r/%s)", uuid, uuid);
             interruptible_sleep_ms(250);   /* space out API calls */
@@ -1111,6 +1115,13 @@ int workers_run(node_registry_t *reg, proxy_pool_t *pool, int direct) {
         wi++;
     }
     g_worker_count = wi;
+    if (pruned) {
+        if (registry_save(EAPP_REGISTRY_FILE, reg) != 0)
+            log_warn("Failed to save pruned registry to %s", EAPP_REGISTRY_FILE);
+        else
+            log_debug("Removed %d unlinked node(s) from %s (only linked nodes kept)",
+                      pruned, EAPP_REGISTRY_FILE);
+    }
     log_info("Node link check: %d linked, %d unlinked (skipped), %d unknown",
              n_linked, n_unlinked, n_unknown);
     if (wi == 0) {

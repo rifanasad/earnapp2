@@ -1504,6 +1504,8 @@ static void test_eapp_state_paths(void) {
     CHECK(eapp_state_init(NULL, NULL) == 0, "state init resolves default dir");
     CHECK(strcmp(eapp_nodes_file(), "state/nodes.txt") == 0,
           "nodes path under state dir");
+    CHECK(strcmp(eapp_wait_linked_file(), "state/wait_for_linked.txt") == 0,
+          "pending urls path renamed to wait_for_linked.txt");
     CHECK(eapp_proxy_user_provided() == 0, "no -pf => proxy not user-provided");
 
     eapp_state_migrate_legacy(0, 0);
@@ -1514,6 +1516,42 @@ static void test_eapp_state_paths(void) {
           "legacy nodes.txt migrated into state dir");
     free(data);
 
+    /* Old state-dir new_node_urls.txt is moved to wait_for_linked.txt. */
+    static const char OLD_PENDING[] =
+        "https://earnapp.com/r/sdk-node-promo\n"
+        "https://earnapp.com/r/sdk-node-stillpending\n"
+        "https://earnapp.com/r/sdk-node-promo\n";   /* duplicate line removed too */
+    CHECK(file_write_all("state/new_node_urls.txt", OLD_PENDING,
+                         sizeof(OLD_PENDING) - 1) == 0,
+          "seed old-name pending file");
+    eapp_state_migrate_legacy(0, 0);
+    CHECK(access("state/wait_for_linked.txt", F_OK) == 0,
+          "old pending file renamed to wait_for_linked.txt");
+    CHECK(access("state/new_node_urls.txt", F_OK) != 0,
+          "old pending file name is gone after rename");
+
+    /* Promotion is the ONLY path into nodes.txt: linked uuid is added and its
+     * pending claim URL is removed; other pending URLs stay. */
+    CHECK(registration_promote_linked("sdk-node-promo") == 0,
+          "promote linked uuid succeeds");
+    CHECK(registration_promote_linked("sdk-node-promo") == 0,
+          "promote is idempotent (no duplicate)");
+    node_registry_t promo = {0};
+    CHECK(registry_load("state/nodes.txt", &promo) == 0 && promo.count == 3,
+          "nodes.txt has existing two + one promoted linked node");
+    int found_promo = 0;
+    for (size_t i = 0; i < promo.count; i++)
+        if (strcmp(promo.nodes[i].uuid, "sdk-node-promo") == 0) found_promo = 1;
+    CHECK(found_promo, "promoted uuid present in nodes.txt");
+    registry_free(&promo);
+    char *pend = NULL;
+    size_t plen = 0;
+    CHECK(file_read_all("state/wait_for_linked.txt", &pend, &plen) == 0 && pend &&
+          strstr(pend, "sdk-node-promo") == NULL &&
+          strstr(pend, "sdk-node-stillpending") != NULL,
+          "promoted uuid removed from wait_for_linked.txt; unlinked stays");
+    free(pend);
+
     CHECK(eapp_state_init(NULL, "myproxies.txt") == 0, "state init with -pf override");
     CHECK(eapp_proxy_user_provided() == 1, "-pf marks proxy user-provided");
     CHECK(strcmp(eapp_proxy_file(), "myproxies.txt") == 0, "-pf proxy path honored");
@@ -1522,10 +1560,12 @@ static void test_eapp_state_paths(void) {
     if (chdir(saved_cwd) != 0) return;
     /* Remove the temp tree (dir is repo-relative: tests/tmp_eapp_state_XXXXXX). */
     char p[600];
-    snprintf(p, sizeof(p), "%s/nodes.txt", dir);      unlink(p);
-    snprintf(p, sizeof(p), "%s/state/nodes.txt", dir); unlink(p);
-    snprintf(p, sizeof(p), "%s/state", dir);          rmdir(p);
-    snprintf(p, sizeof(p), "%s", dir);                rmdir(p);
+    snprintf(p, sizeof(p), "%s/nodes.txt", dir);              unlink(p);
+    snprintf(p, sizeof(p), "%s/state/nodes.txt", dir);        unlink(p);
+    snprintf(p, sizeof(p), "%s/state/wait_for_linked.txt", dir); unlink(p);
+    snprintf(p, sizeof(p), "%s/state/new_node_urls.txt", dir); unlink(p);
+    snprintf(p, sizeof(p), "%s/state", dir);                  rmdir(p);
+    snprintf(p, sizeof(p), "%s", dir);                        rmdir(p);
 }
 
 int main(void) {

@@ -7,6 +7,7 @@ nodes.txt
 proxies.txt
 proxies_banned.txt
 new_node_urls.txt
+wait_for_linked.txt
 consent
 oldcid
 *.log
