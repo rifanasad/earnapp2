@@ -433,6 +433,37 @@ int proxy_only_country_active(void) {
     return g_only_country[0] != '\0';
 }
 
+/* Best-effort country targeting for source URLs. When an allow-list is active,
+ * rewrite the two source families that accept a country filter so the fetch
+ * itself requests that country (fewer irrelevant candidates). Pure and
+ * reentrant: writes into out and returns it. The socks5/http substring used by
+ * fetch_worker for type inference is preserved. A wrong guess only zeroes that
+ * one source; the geo filter remains the hard guarantee. */
+const char *proxy_source_url_for_country(const char *url, char *out, size_t outsz) {
+    if (!out || outsz == 0) return url;
+    if (!url) { out[0] = '\0'; return out; }
+    if (!proxy_only_country_active()) {
+        snprintf(out, outsz, "%s", url);
+        return out;
+    }
+    const char *ca = strstr(url, "country=all");
+    if (ca) {
+        size_t pre = (size_t)(ca - url);
+        size_t plen = strlen("country=all");
+        int n = snprintf(out, outsz, "%.*scountry=%s%s",
+                         (int)pre, url, g_only_country, ca + plen);
+        if (n < 0 || (size_t)n >= outsz) snprintf(out, outsz, "%s", url);
+        return out;
+    }
+    if (strstr(url, "proxylist.geonode.com/api/proxy-list")) {
+        int n = snprintf(out, outsz, "%s&filter[country]=%s", url, g_only_country);
+        if (n < 0 || (size_t)n >= outsz) snprintf(out, outsz, "%s", url);
+        return out;
+    }
+    snprintf(out, outsz, "%s", url);
+    return out;
+}
+
 int proxy_country_blocked(const char *cc) {
     if (!cc || !cc[0]) return 0;
     /* Allow-list mode: anything that is not the required country is blocked. */
@@ -572,7 +603,8 @@ static void *fetch_worker(void *arg) {
     int added = 0;
     for (size_t i = args->start; i < args->total; i += args->stride) {
         if (daemon_shutting_down()) break;
-        const char *url = proxy_sources[i];
+        char curl[640];
+        const char *url = proxy_source_url_for_country(proxy_sources[i], curl, sizeof(curl));
         proxy_type_t type = (strstr(url, "socks5") != NULL) ? PROXY_SOCKS5 : PROXY_HTTP;
         added += fetch_single_source(url, type, args->pool, args->mutex);
     }
@@ -639,6 +671,7 @@ typedef struct {
     int *alive_count;
     pthread_mutex_t *mutex;
     const char *test_url;
+    uint64_t deadline_ms;   /* 0 = no deadline; probing stops at/after this */
 } test_args_t;
 
 static const char *const PROXY_TEST_CONTROL_HOST = "proxyjs.brdtnet.com";
@@ -758,6 +791,7 @@ static void *test_worker(void *arg) {
     
     for (size_t i = args->start_idx; i < args->end_idx; i++) {
         if (daemon_shutting_down()) break;
+        if (args->deadline_ms && time_ms() >= args->deadline_ms) break;
         proxy_t *p = &args->pool->proxies[i];
         uint64_t start = time_ms();
         int alive = test_proxy_single(p, args->timeout_sec);
@@ -778,7 +812,8 @@ static void *test_worker(void *arg) {
 
 #define PROXY_TEST_MAX_WORKERS 32
 
-int proxy_pool_test_all(proxy_pool_t *pool, int workers, int timeout_sec, int sample) {
+int proxy_pool_test_all(proxy_pool_t *pool, int workers, int timeout_sec, int sample,
+                        uint64_t deadline_ms) {
     if (!pool || pool->count == 0 || daemon_shutting_down()) return 0;
 
     size_t test_count = pool->count;
@@ -816,6 +851,7 @@ int proxy_pool_test_all(proxy_pool_t *pool, int workers, int timeout_sec, int sa
         args[i].alive_count = &alive_count;
         args[i].mutex = &mutex;
         args[i].test_url = "https://api.ipify.org";
+        args[i].deadline_ms = deadline_ms;
         if (args[i].start_idx >= args[i].end_idx) continue;
         if (pthread_create(&threads[started], NULL, test_worker, &args[i]) == 0)
             started++;
@@ -826,13 +862,14 @@ int proxy_pool_test_all(proxy_pool_t *pool, int workers, int timeout_sec, int sa
     for (int i = 0; i < started; i++)
         pthread_join(threads[i], NULL);
 
-    /* Mark untested proxies (beyond sample) as dead so they are not saved.
-     * Without this, a sample run leaves the rest alive=1 and rank_and_save
-     * exports the whole untested pool (O(n²) maintainer freeze). */
-    if (test_count < pool->count) {
-        for (size_t i = test_count; i < pool->count; i++)
+    /* Mark every proxy that was never actually probed dead: those beyond
+     * `sample`, plus any skipped by the deadline or shutdown (last_check stays
+     * 0 from proxy_pool_add). Without this, rank_and_save would persist them
+     * as if validated, and a sample/deadline-truncated run would export the
+     * whole untested pool. */
+    for (size_t i = 0; i < pool->count; i++)
+        if (pool->proxies[i].last_check == 0)
             pool->proxies[i].alive = 0;
-    }
 
     log_info("Proxy test done: %d alive out of %zu tested", alive_count, test_count);
     
@@ -1097,6 +1134,23 @@ int proxy_pool_filter_countries(proxy_pool_t *pool) {
         }
     }
 
+    /* Allow-list mode cannot prove the country of a hostname exit (the geo
+     * probe only batches IPv4 literals), so drop alive proxies that are not
+     * IPv4 literals. Losing hostname exits here is the correct strict trade:
+     * an unverifiable exit must not leak into a CC-only pool. */
+    if (proxy_only_country_active()) {
+        for (size_t i = 0; i < pool->count; i++) {
+            if (!pool->proxies[i].alive) continue;
+            struct in_addr a4;
+            if (inet_pton(AF_INET, pool->proxies[i].host, &a4) != 1) {
+                pool->proxies[i].alive = 0;
+                removed++;
+                log_info("Geo filter: drop %s (allow-list requires a verifiable IPv4 exit)",
+                         pool->proxies[i].host);
+            }
+        }
+    }
+
     free(bidx); free(bips); free(body); free(resp);
     log_info("Geo filter: dropped %d proxies (blocked country / hosting / proxy) in %d batches",
              removed, batches);
@@ -1140,6 +1194,47 @@ int proxy_pool_rank_and_save(proxy_pool_t *pool, int keep_max) {
     else
         log_info("Saved %d proxies to %s", saved, EAPP_PROXY_FILE);
     return kept;
+}
+
+#define PROXY_BOOTSTRAP_MAX_CANDIDATES 3000
+
+/* Bootstrap the pool from providers when proxies.txt is empty/missing. Bounded
+ * by budget_sec wall-clock and shutdown-aware. Fetches API+raw sources
+ * (country-aware via proxy_source_url_for_country), caps candidates, liveness
+ * tests with a hard deadline (untested -> dead), geo-filters, and persists the
+ * survivors to EAPP_PROXY_FILE. Returns the usable (alive) count, or 0 on
+ * shutdown/offline/empty. The caller decides whether to exit. */
+int proxy_pool_bootstrap(proxy_pool_t *pool, int budget_sec) {
+    if (!pool || daemon_shutting_down()) return 0;
+    if (budget_sec <= 0) budget_sec = 120;
+    uint64_t deadline = time_ms() + (uint64_t)budget_sec * 1000ULL;
+
+    log_info("Bootstrap: fetching proxy candidates from providers (budget %ds)...",
+             budget_sec);
+    proxy_pool_fetch_api_sources(pool);
+    if (!daemon_shutting_down() && time_ms() < deadline)
+        proxy_pool_fetch_sources(pool);
+    if (daemon_shutting_down()) return 0;
+
+    if (pool->count > PROXY_BOOTSTRAP_MAX_CANDIDATES)
+        pool->count = PROXY_BOOTSTRAP_MAX_CANDIDATES;
+
+    /* Always liveness-test (deadline-bounded); the post-join sweep marks any
+     * proxy not actually probed dead so nothing unvalidated is persisted. */
+    proxy_pool_test_all(pool, 32, 8, 0, deadline);
+    if (daemon_shutting_down()) return 0;
+
+    /* Single geo-filter authority for the bootstrap; main() must not re-filter
+     * (a rate-limited second pass could empty a pool bootstrap just filled). */
+    proxy_pool_filter_countries(pool);
+
+    size_t usable = 0;
+    for (size_t i = 0; i < pool->count; i++)
+        if (pool->proxies[i].alive) usable++;
+    if (usable > 0)
+        proxy_pool_rank_and_save(pool, 0);   /* keep all survivors, persist */
+    log_info("Bootstrap: %zu usable proxies", usable);
+    return (int)usable;
 }
 
 int proxy_pool_add(proxy_pool_t *pool, proxy_type_t type, const char *host, uint16_t port) {

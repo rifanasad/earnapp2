@@ -697,7 +697,10 @@ static int worker_try_register(worker_t *w) {
     int reg = register_node_attempts(w->uuid, ptype, phost[0] ? phost : NULL, pport,
                                      install_url, sizeof(install_url), 3);
     if (reg == 0) {
-        log_info("Worker %s: registered OK -> %s", w->uuid, install_url);
+        /* install_device is re-run per worker on every start; the claim URL is
+         * debug-only here so earnapp.com/r/ links surface only for unlinked
+         * nodes (link gate) and genuinely new nodes (new_node_urls.txt). */
+        log_debug("Worker %s: registered OK -> %s", w->uuid, install_url);
         return 0;
     }
     log_warn("Worker %s: registration failed; will retry on reconnect", w->uuid);
@@ -907,7 +910,7 @@ static void *proxy_maintainer(void *arg) {
                 if (got > 0) {
                     size_t cap = proxy_only_country_active() ? 3000 : 4500;
                     if (cand.count > cap) cand.count = cap;
-                    proxy_pool_test_all(&cand, 160, 8, 0);
+                    proxy_pool_test_all(&cand, 160, 8, 0, 0);
                     proxy_pool_filter_countries(&cand);
                     if (daemon_shutting_down()) {
                         proxy_pool_free(&cand);
@@ -997,7 +1000,7 @@ static void *proxy_maintainer(void *arg) {
             }
             pthread_mutex_unlock(&g_proxy_list_mutex);
             if (probe.count > 0) {
-                proxy_pool_test_all(&probe, 48, 8, 0);
+                proxy_pool_test_all(&probe, 48, 8, 0, 0);
                 if (daemon_shutting_down()) {
                     proxy_pool_free(&probe);
                     break;
@@ -1076,8 +1079,10 @@ int workers_run(node_registry_t *reg, proxy_pool_t *pool, int direct) {
         }
         if (link_state == 1) {
             n_linked++;
-            log_info("Node %s linked%s%s", uuid,
-                     link_user[0] ? " to " : "", link_user);
+            /* Linked nodes are the normal case; keep them out of the default
+             * output so only unlinked nodes (with their claim URL) stand out. */
+            log_debug("Node %s linked%s%s", uuid,
+                      link_user[0] ? " to " : "", link_user);
         } else {
             n_unknown++;
             log_warn("Node %s: link check failed; running anyway", uuid);

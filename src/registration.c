@@ -112,8 +112,10 @@ static int do_register(const char *uuid, proxy_type_t ptype, const char *phost, 
         long retry_after = (status == 429) ? parse_retry_after_ms(&resp) : -1;
 
         if (rc == 0 && status == 200 && response_has_ok(&resp)) {
-            log_info("Registered: %s -> install_device (resp=%.200s)", uuid,
-                     resp.body.data ? resp.body.data : "");
+            /* Per-node registration detail; debug-only so the run output is
+             * not flooded with install_device confirmations for linked nodes. */
+            log_debug("Registered: %s -> install_device (resp=%.200s)", uuid,
+                      resp.body.data ? resp.body.data : "");
             http_resp_free(&resp);
             return 0;
         }

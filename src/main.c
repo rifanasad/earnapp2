@@ -21,6 +21,11 @@
 #include <time.h>
 #include <errno.h>
 
+/* Wall-clock budget for the startup proxy bootstrap (non-direct mode, empty
+ * proxies.txt). Bounded so a dead/slow provider set cannot hang startup; the
+ * maintainer thread keeps refilling afterwards. */
+#define PROXY_BOOTSTRAP_BUDGET_SEC 120
+
 static void usage(const char *prog) {
     fprintf(stderr,
         "Usage: %s [options]\n"
@@ -143,10 +148,17 @@ int main(int argc, char **argv) {
     proxy_pool_t pool;
     memset(&pool, 0, sizeof(pool));
     if (!direct) {
+        int bootstrapped = 0;
         if (proxy_pool_load(EAPP_PROXY_FILE, &pool) <= 0) {
-            log_error("No proxies available in %s", EAPP_PROXY_FILE);
-            registry_free(&reg);
-            return 1;
+            log_info("No usable proxies in %s; bootstrapping from providers...",
+                     EAPP_PROXY_FILE);
+            if (proxy_pool_bootstrap(&pool, PROXY_BOOTSTRAP_BUDGET_SEC) <= 0) {
+                log_error("No usable proxies after bootstrap (offline, or the "
+                          "country allow-list emptied the pool); giving up");
+                registry_free(&reg);
+                return 1;
+            }
+            bootstrapped = 1;
         }
         /* Spread workers randomly so no single host gets hammered. */
         for (size_t i = pool.count; i > 1; i--) {
@@ -155,7 +167,11 @@ int main(int argc, char **argv) {
             pool.proxies[i-1] = pool.proxies[j];
             pool.proxies[j] = t;
         }
-        proxy_pool_filter_countries(&pool);
+        /* The bootstrap already geo-filtered (and persisted) its pool; running
+         * the filter again under an allow-list risks a rate-limited second pass
+         * emptying a pool bootstrap just succeeded on. */
+        if (!bootstrapped)
+            proxy_pool_filter_countries(&pool);
 
         /* No destructive startup probe: the maintainer thread validates/refills
          * every ~2 min. A probe here would mark the whole first-sample dead

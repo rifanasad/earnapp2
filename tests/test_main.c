@@ -1324,13 +1324,84 @@ static void test_proxy_pool_ops(void) {
     rmdir(dir);
 }
 
+/* ===== Pass 6: country-aware source URLs, bounded test_all, bootstrap ===== */
+
+static void test_proxy_country_url(void) {
+    char out[640];
+    const char *url;
+
+    /* No allow-list: every source passes through untouched. */
+    proxy_set_only_country(NULL);
+    url = "https://api.proxyscrape.com/v2/?request=getproxies&protocol=http&timeout=10000&country=all&ssl=all&anonymity=all";
+    proxy_source_url_for_country(url, out, sizeof(out));
+    CHECK(strcmp(out, url) == 0, "no allow-list leaves URL untouched");
+
+    CHECK(proxy_set_only_country("US") == 0, "set allow-list US");
+
+    /* proxyscrape: country=all -> country=US; the socks5 marker survives so
+     * fetch_worker still infers the proxy type. */
+    url = "https://api.proxyscrape.com/v2/?request=getproxies&protocol=socks5&timeout=10000&country=all&ssl=all&anonymity=all";
+    proxy_source_url_for_country(url, out, sizeof(out));
+    CHECK(strstr(out, "country=US") != NULL && strstr(out, "protocol=socks5") != NULL &&
+          strstr(out, "country=all") == NULL,
+          "proxyscrape country injected, socks5 marker preserved");
+
+    /* geonode: filter[country] appended. */
+    url = "https://proxylist.geonode.com/api/proxy-list?limit=500&page=1&sort_by=lastChecked&sort_type=desc&protocols=http";
+    proxy_source_url_for_country(url, out, sizeof(out));
+    CHECK(strstr(out, "filter[country]=US") != NULL, "geonode country injected");
+
+    /* A source with no country parameter is left unchanged. */
+    url = "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt";
+    proxy_source_url_for_country(url, out, sizeof(out));
+    CHECK(strcmp(out, url) == 0, "non-country source unchanged under allow-list");
+
+    /* Clearing the allow-list restores pass-through. */
+    proxy_set_only_country("");
+    url = "https://api.proxyscrape.com/v2/?request=getproxies&protocol=http&country=all";
+    proxy_source_url_for_country(url, out, sizeof(out));
+    CHECK(strcmp(out, url) == 0, "cleared allow-list leaves URL untouched");
+}
+
+static void test_proxy_test_deadline_sweep(void) {
+    proxy_pool_t pool;
+    memset(&pool, 0, sizeof(pool));
+    g_test_shutdown = 0;
+    CHECK(proxy_pool_add(&pool, PROXY_HTTP, "192.0.2.10", 8080) == 0, "deadline fixture http");
+    CHECK(proxy_pool_add(&pool, PROXY_SOCKS5, "192.0.2.11", 1080) == 0, "deadline fixture socks5");
+
+    /* A deadline in the past stops probing before any network call; the
+     * post-join sweep must then mark both never-probed proxies dead. */
+    uint64_t now = time_ms();
+    uint64_t past = now > 2000 ? now - 2000 : 1;
+    int alive = proxy_pool_test_all(&pool, 2, 1, 0, past);
+    CHECK(alive == 0, "past-deadline test_all validates nothing (got %d)", alive);
+    CHECK(pool.proxies[0].alive == 0 && pool.proxies[1].alive == 0,
+          "never-probed proxies swept dead (last_check==0)");
+    proxy_pool_free(&pool);
+}
+
+static void test_proxy_bootstrap_shutdown(void) {
+    proxy_pool_t pool;
+    memset(&pool, 0, sizeof(pool));
+    g_test_shutdown = 1;
+    uint64_t t0 = time_ms();
+    int got = proxy_pool_bootstrap(&pool, 5);
+    uint64_t elapsed = time_ms() - t0;
+    g_test_shutdown = 0;
+    CHECK(got == 0, "bootstrap short-circuits on shutdown (got %d)", got);
+    CHECK(elapsed < 500, "bootstrap shutdown abort is prompt (%llu ms)",
+          (unsigned long long)elapsed);
+    proxy_pool_free(&pool);
+}
+
 /* Pool maintenance paths must bail out without network calls once shutdown is
  * requested, and leave pool entries untouched. */
 static void test_shutdown_predicates(void) {
     proxy_pool_t pool = {0};
     CHECK(proxy_pool_add(&pool, PROXY_HTTP, "127.0.0.1", 1) == 0, "shutdown fixture add");
     g_test_shutdown = 1;
-    CHECK(proxy_pool_test_all(&pool, 2, 1, 0) == 0, "test_all short-circuits on shutdown");
+    CHECK(proxy_pool_test_all(&pool, 2, 1, 0, 0) == 0, "test_all short-circuits on shutdown");
     CHECK(proxy_pool_filter_countries(&pool) == 0, "filter_countries short-circuits on shutdown");
     CHECK(proxy_pool_fetch_sources(&pool) == 0, "fetch_sources short-circuits on shutdown");
     CHECK(proxy_pool_fetch_api_sources(&pool) == 0, "fetch_api_sources short-circuits on shutdown");
@@ -1428,6 +1499,9 @@ int main(void) {
     test_status_module();
     test_proxy_validation();
     test_proxy_pool_ops();
+    test_proxy_country_url();
+    test_proxy_test_deadline_sweep();
+    test_proxy_bootstrap_shutdown();
     test_shutdown_predicates();
     test_files_registry_config();
 
