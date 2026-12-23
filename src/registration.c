@@ -189,10 +189,14 @@ static int do_register(const char *uuid, proxy_type_t ptype, const char *phost, 
             log_debug("register throttled (429), global backoff (attempt %d/%d)",
                       attempt + 1, max_attempts);
         } else {
-            log_warn("register %s gagal (percobaan %d/%d) rc=%d status=%d%s, retry...",
-                     uuid + (strncmp(uuid, "sdk-node-", 9) == 0 ? 9 : 0),
-                     attempt + 1, max_attempts, rc, status,
-                     (status == 200 && rc == 0) ? " (bad body)" : "");
+            /* Transient per-attempt failure (network/TLS rc=-1, 5xx, bad body):
+             * debug-only, because the worker retries and a uuid that exhausts
+             * every attempt is still reported once at warn level by reg_worker.
+             * Warning on every retry just floods the -n output. */
+            log_debug("register %s gagal (percobaan %d/%d) rc=%d status=%d%s, retry...",
+                      uuid + (strncmp(uuid, "sdk-node-", 9) == 0 ? 9 : 0),
+                      attempt + 1, max_attempts, rc, status,
+                      (status == 200 && rc == 0) ? " (bad body)" : "");
         }
         http_resp_free(&resp);
 
