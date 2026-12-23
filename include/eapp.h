@@ -250,12 +250,21 @@ void tls_close(tls_conn_t *c);
 int tls_read_full(tls_conn_t *c, void *buf, size_t len, int timeout_sec);
 
 /* HTTP/1.1 request over TLS. resp is initialized from scratch (no need to
- * zero/pre-init it); Connection: close framing, chunked bodies decoded, body
- * capped at 16 MiB. Returns 0 when a complete HTTP response was received,
- * -1 on transport/parse error. */
+ * zero/pre-init it); chunked bodies decoded, body capped at 16 MiB. Returns 0
+ * when a complete HTTP response was received, -1 on transport/parse error.
+ * The default request sends Connection: close. */
 int http_request(tls_conn_t *c, const char *method, const char *path, const char *host,
                  const char *content_type, const void *body, size_t body_len,
                  const char *user_agent, http_resp_t *resp);
+/* Same as http_request, but asks for Connection: keep-alive and reports via
+ * *reusable whether this TLS connection may carry another request (HTTP/1.1,
+ * Content-Length/chunked framed, complete response, no Connection: close).
+ * Either way the caller still owns and must eventually tls_close(c). */
+int http_request_keepalive(tls_conn_t *c, const char *method, const char *path,
+                           const char *host, const char *content_type,
+                           const void *body, size_t body_len,
+                           const char *user_agent, int *reusable,
+                           http_resp_t *resp);
 void http_resp_free(http_resp_t *resp);
 /* Plain HTTP GET (port 80) for public lookup APIs. Copies body into out
  * (NUL-terminated) on HTTP 200. Returns 0 on success. */

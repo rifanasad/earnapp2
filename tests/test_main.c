@@ -497,6 +497,120 @@ static void test_http_client(void) {
         0, 0, 204, "", 0);
 }
 
+/* ===== Keep-alive HTTP reuse ===== */
+
+typedef struct {
+    const char *resp;
+    int requests;
+    int saw_keepalive;
+    int saw_second;
+} http_keepalive_scenario_t;
+
+static void http_keepalive_handler(void *arg, int fd, SSL *ssl) {
+    http_keepalive_scenario_t *sc = (http_keepalive_scenario_t *)arg;
+    char req[2048];
+    for (int i = 0; i < sc->requests; i++) {
+        int n = mock_read_http_request(fd, ssl, req, sizeof(req));
+        if (n <= 0) return;
+        if (i == 0 && strstr(req, "Connection: keep-alive\r\n") &&
+            strstr(req, "GET /one HTTP/1.1"))
+            sc->saw_keepalive = 1;
+        if (i == 1 && strstr(req, "GET /two HTTP/1.1"))
+            sc->saw_second = 1;
+        if (mock_write_all(fd, ssl, sc->resp, strlen(sc->resp)) != 0) return;
+    }
+}
+
+static void test_http_keepalive(void) {
+    http_keepalive_scenario_t sc = {
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello",
+        2, 0, 0
+    };
+    uint16_t port = 0;
+    mock_server_t *srv = mock_server_start(1, http_keepalive_handler, &sc, &port);
+    CHECK(srv != NULL, "keepalive server start");
+    if (srv) {
+        tls_ctx_t *ctx = tls_ctx_create(0, 0);
+        tls_conn_t *conn = ctx ? tls_connect(ctx, "127.0.0.1", port, 5) : NULL;
+        CHECK(conn != NULL, "keepalive connect");
+        if (conn) {
+            http_resp_t r1, r2;
+            int reusable1 = 0, reusable2 = 0;
+            int rc1 = http_request_keepalive(conn, "GET", "/one", "example.com",
+                                             NULL, NULL, 0, "test-ua",
+                                             &reusable1, &r1);
+            CHECK(rc1 == 0 && reusable1 == 1 && r1.status_code == 200 &&
+                  r1.body.len == 5 && memcmp(r1.body.data, "hello", 5) == 0,
+                  "keepalive first request reusable (rc=%d reusable=%d)",
+                  rc1, reusable1);
+            http_resp_free(&r1);
+
+            int rc2 = http_request_keepalive(conn, "GET", "/two", "example.com",
+                                             NULL, NULL, 0, "test-ua",
+                                             &reusable2, &r2);
+            CHECK(rc2 == 0 && reusable2 == 1 && r2.status_code == 200 &&
+                  r2.body.len == 5 && memcmp(r2.body.data, "hello", 5) == 0,
+                  "keepalive second request on same TLS socket (rc=%d reusable=%d)",
+                  rc2, reusable2);
+            http_resp_free(&r2);
+            CHECK(sc.saw_keepalive, "keepalive request sent Connection: keep-alive");
+            CHECK(sc.saw_second, "second request arrived on the reused connection");
+            tls_close(conn);
+        }
+        if (ctx) tls_ctx_free(ctx);
+        mock_server_stop(srv);
+    }
+
+    static const struct {
+        const char *label;
+        const char *raw;
+        int expect_rc;
+        int expect_reusable;
+    } cases[] = {
+        { "peer connection close",
+          "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",
+          0, 0 },
+        { "token list with close",
+          "HTTP/1.1 200 OK\r\nConnection: keep-alive, close\r\nContent-Length: 2\r\n\r\nok",
+          0, 0 },
+        { "http/1.0 defaults to close",
+          "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok",
+          0, 0 },
+        { "close-delimited has no framing",
+          "HTTP/1.1 200 OK\r\n\r\nok",
+          0, 0 },
+        { "chunked keepalive reusable",
+          "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+          0, 1 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        http_keepalive_scenario_t cs = { cases[i].raw, 1, 0, 0 };
+        uint16_t cport = 0;
+        mock_server_t *csrv = mock_server_start(1, http_keepalive_handler, &cs, &cport);
+        if (!csrv) { CHECK(0, "%s: server start", cases[i].label); continue; }
+        tls_ctx_t *cctx = tls_ctx_create(0, 0);
+        tls_conn_t *cconn = cctx ? tls_connect(cctx, "127.0.0.1", cport, 5) : NULL;
+        if (!cconn) {
+            CHECK(0, "%s: connect", cases[i].label);
+        } else {
+            http_resp_t resp;
+            int reusable = -1;
+            int rc = http_request_keepalive(cconn, "GET", "/one", "example.com",
+                                            NULL, NULL, 0, "test-ua",
+                                            &reusable, &resp);
+            CHECK(rc == cases[i].expect_rc,
+                  "%s: rc=%d (want %d)", cases[i].label, rc, cases[i].expect_rc);
+            CHECK(reusable == cases[i].expect_reusable,
+                  "%s: reusable=%d (want %d)", cases[i].label, reusable,
+                  cases[i].expect_reusable);
+            if (rc == 0) http_resp_free(&resp);
+            tls_close(cconn);
+        }
+        if (cctx) tls_ctx_free(cctx);
+        mock_server_stop(csrv);
+    }
+}
+
 /* ===== tls_read_until boundary tests ===== */
 
 typedef struct {
@@ -835,6 +949,7 @@ static void test_tls_spki_pins(void) {
         char nc[45];
         memcpy(nc, TEST_ZERO_PIN, 44);
         nc[42] = 'B';
+        nc[44] = '\0';
         snprintf(env, sizeof(env), "localhost=%s", nc);
         pin_env_reject(env, "non-canonical pin");
         snprintf(env, sizeof(env), "localhost=%s,", pin);
@@ -1577,6 +1692,7 @@ int main(void) {
     test_dns_async_resolver();
     test_net_handshakes();
     test_http_client();
+    test_http_keepalive();
     test_tls_read_until_boundary();
     test_tls_verify();
     test_tls_spki_pins();

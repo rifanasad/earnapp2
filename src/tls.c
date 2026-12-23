@@ -665,6 +665,38 @@ static void http_headers_framing(const char *headers, size_t len,
     }
 }
 
+/* True when response headers carry Connection: close (comma-list aware). */
+static int http_headers_connection_close(const char *headers, size_t len) {
+    if (!headers || len == 0) return 0;
+    const char *p = headers;
+    const char *end = headers + len;
+    const char *nl = memchr(p, '\n', (size_t)(end - p));
+    if (!nl) return 0;
+    p = nl + 1;
+    while (p < end) {
+        nl = memchr(p, '\n', (size_t)(end - p));
+        size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        while (ll > 0 && (p[ll - 1] == '\r' || p[ll - 1] == '\n')) ll--;
+        if (ll == 0) break;
+        if (ll >= 11 && strncasecmp(p, "Connection:", 11) == 0) {
+            const char *v = p + 11;
+            const char *ve = p + ll;
+            while (v < ve) {
+                while (v < ve && (*v == ' ' || *v == '\t' || *v == ',')) v++;
+                const char *tok = v;
+                while (v < ve && *v != ',') v++;
+                const char *te = v;
+                while (te > tok && (te[-1] == ' ' || te[-1] == '\t')) te--;
+                if (te - tok == 5 && strncasecmp(tok, "close", 5) == 0)
+                    return 1;
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return 0;
+}
+
 /* State of a chunked body: 1 complete, 0 incomplete, -1 malformed. */
 static int http_chunked_state(const char *src, size_t len) {
     size_t pos = 0;
@@ -746,11 +778,13 @@ static int http_decode_chunked(const char *src, size_t len, buf_t *out) {
     }
 }
 
-int http_request(tls_conn_t *conn, const char *method, const char *path,
-                 const char *host, const char *content_type,
-                 const void *body, size_t body_len,
-                 const char *user_agent, http_resp_t *resp) {
+static int http_request_impl(tls_conn_t *conn, const char *method, const char *path,
+                             const char *host, const char *content_type,
+                             const void *body, size_t body_len,
+                             const char *user_agent, int keepalive,
+                             int *reusable, http_resp_t *resp) {
     if (!conn || !method || !path || !host || !resp) return -1;
+    if (reusable) *reusable = 0;
     /* Initialize from scratch. Callers must not pass a live response struct;
      * all call sites pass a fresh stack struct, and this avoids UB when the
      * caller did not zero it. */
@@ -770,7 +804,8 @@ int http_request(tls_conn_t *conn, const char *method, const char *path,
         buf_append_str(&req, host) != 0 ||
         buf_append_str(&req, "\r\nUser-Agent: ") != 0 ||
         buf_append_str(&req, user_agent ? user_agent : EAPP_UA) != 0 ||
-        buf_append_str(&req, "\r\nConnection: close\r\n") != 0) {
+        buf_append_str(&req, keepalive ? "\r\nConnection: keep-alive\r\n"
+                                       : "\r\nConnection: close\r\n") != 0) {
         ok = -1;
     }
     if (ok == 0 && content_type && body_len > 0) {
@@ -916,8 +951,32 @@ int http_request(tls_conn_t *conn, const char *method, const char *path,
         }
     }
 
+    if (reusable) {
+        int framed = resp_chunked || resp_has_cl;
+        int http11 = resp_buf.len >= 8 && memcmp(resp_buf.data, "HTTP/1.1", 8) == 0;
+        int peer_close = http_headers_connection_close(resp_buf.data, header_len);
+        *reusable = (keepalive && complete && framed && http11 && !peer_close) ? 1 : 0;
+    }
+
     buf_free(&resp_buf);
     return 0;
+}
+
+int http_request(tls_conn_t *conn, const char *method, const char *path,
+                 const char *host, const char *content_type,
+                 const void *body, size_t body_len,
+                 const char *user_agent, http_resp_t *resp) {
+    return http_request_impl(conn, method, path, host, content_type, body, body_len,
+                             user_agent, 0, NULL, resp);
+}
+
+int http_request_keepalive(tls_conn_t *conn, const char *method, const char *path,
+                           const char *host, const char *content_type,
+                           const void *body, size_t body_len,
+                           const char *user_agent, int *reusable,
+                           http_resp_t *resp) {
+    return http_request_impl(conn, method, path, host, content_type, body, body_len,
+                             user_agent, 1, reusable, resp);
 }
 
 void http_resp_free(http_resp_t *resp) {

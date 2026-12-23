@@ -24,6 +24,8 @@ static int client_request(const char *method, const char *path,
                           const char *body, size_t body_len,
                           const char *content_type, const reg_route_t *route,
                           http_resp_t *resp);
+/* Last successful control host: 0 = client.earnapp.com, 1 = www front. */
+static atomic_int g_client_prefer_front = 0;
 
 /* ===== Registration rate gate (429-patient) =====
  * The server limits /install_device per source IP: a concurrent burst produced
@@ -35,6 +37,8 @@ static int client_request(const char *method, const char *path,
  * the consecutive-429 escalation. This is deliberately "respect the rate limit
  * and be patient so the run completes", NOT rate-limit evasion. */
 #define REG_MIN_INTERVAL_MS    2000     /* baseline spacing between requests    */
+#define REG_CONTROL_TIMEOUT_S  10       /* normal control-plane connect/TLS wait */
+#define REG_CANONICAL_PROBE_TIMEOUT_S 3 /* fail fast to front when AWS IP blocked */
 #define REG_RETRY_AFTER_CAP_MS 600000   /* honour Retry-After up to 10 minutes  */
 #define REG_COOLDOWN_CEILING_MS 1800000 /* never pause > 30 min in one window   */
 #define REG_CONSEC_429_CEILING 60       /* give up after 60 straight 429 rounds */
@@ -273,6 +277,64 @@ static int json_has_key(json_value_t *obj, const char *key) {
 }
 
 /* ---- is_linked: whether the user has linked this node to their account ---- */
+
+/* Direct /is_linked polls reuse one verified keep-alive TLS connection. Before
+ * this each check paid a fresh TLS handshake (~1-3s), which made -n detection
+ * sluggish. Serialized by a mutex so the connection is only used by one query
+ * at a time; stale peer-closed sockets are replaced and retried once. */
+static pthread_mutex_t g_link_conn_mu = PTHREAD_MUTEX_INITIALIZER;
+static tls_ctx_t *g_link_ctx;
+static tls_conn_t *g_link_conn;
+
+static void link_conn_drop_locked(void) {
+    if (g_link_conn) {
+        tls_close(g_link_conn);
+        g_link_conn = NULL;
+    }
+}
+
+static int link_conn_open_locked(void) {
+    if (g_link_conn) return 0;
+    if (!g_link_ctx) {
+        g_link_ctx = tls_ctx_create(1, 1);
+        if (!g_link_ctx) return -1;
+    }
+    int first_front = atomic_load(&g_client_prefer_front) ? 1 : 0;
+    const char *host1 = first_front ? EAPP_CLIENT_FRONT : EAPP_CLIENT_HOST;
+    int timeout1 = first_front ? REG_CONTROL_TIMEOUT_S : REG_CANONICAL_PROBE_TIMEOUT_S;
+    g_link_conn = tls_connect_sni(g_link_ctx, host1, host1, 443, timeout1);
+    if (g_link_conn) return 0;
+    if (daemon_shutting_down()) return -1;
+
+    int second_front = !first_front;
+    const char *host2 = second_front ? EAPP_CLIENT_FRONT : EAPP_CLIENT_HOST;
+    g_link_conn = tls_connect_sni(g_link_ctx, host2, host2, 443, REG_CONTROL_TIMEOUT_S);
+    if (!g_link_conn) return -1;
+    atomic_store(&g_client_prefer_front, second_front);
+    return 0;
+}
+
+static int link_conn_get_locked(const char *path, http_resp_t *resp) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int had_conn = (g_link_conn != NULL);
+        if (link_conn_open_locked() != 0) return -1;
+        int reusable = 0;
+        int rc = http_request_keepalive(g_link_conn, "GET", path, EAPP_CLIENT_HOST,
+                                        NULL, NULL, 0, EAPP_UA,
+                                        &reusable, resp);
+        if (rc == 0) {
+            if (!reusable) link_conn_drop_locked();
+            return 0;
+        }
+        http_resp_free(resp);
+        link_conn_drop_locked();
+        /* A kept-alive peer may have closed the idle socket: reconnect once.
+         * A fresh connect/request failure is returned for caller backoff. */
+        if (!had_conn || daemon_shutting_down()) return -1;
+    }
+    return -1;
+}
+
 int node_is_linked(const char *uuid, char *user_out, size_t user_len) {
     if (user_out && user_len) user_out[0] = '\0';
     if (!uuid || !uuid[0]) return -1;
@@ -284,7 +346,9 @@ int node_is_linked(const char *uuid, char *user_out, size_t user_len) {
     if (pl <= 0 || pl >= (int)sizeof(path)) return -1;
 
     http_resp_t resp = {0};
-    int rc = client_request("GET", path, NULL, 0, "application/json", NULL, &resp);
+    pthread_mutex_lock(&g_link_conn_mu);
+    int rc = link_conn_get_locked(path, &resp);
+    pthread_mutex_unlock(&g_link_conn_mu);
     if (rc != 0 || resp.status_code != 200 || resp.body.len == 0 || !resp.body.data) {
         http_resp_free(&resp);
         return -1;
@@ -421,7 +485,7 @@ int registration_wait_linked(char **uuids, int n, int goal) {
             /* st == 0 (not yet linked) or -1 (unknown): re-check next pass. */
         }
         if (done >= goal || daemon_shutting_down()) break;
-        if (reg_sleep_ms(5000)) break;       /* inter-pass pause, Ctrl-C aware */
+        if (reg_sleep_ms(2000)) break;       /* inter-pass pause, Ctrl-C aware */
     }
     free(linked);
     if (done >= goal && !daemon_shutting_down()) {
@@ -454,24 +518,24 @@ static int client_attempt(const reg_route_t *route,
                           const char *method, const char *path,
                           const char *body, size_t body_len,
                           const char *content_type, const char *host_header,
-                          http_resp_t *resp) {
+                          int timeout_sec, http_resp_t *resp) {
     tls_ctx_t *ctx = tls_ctx_create(1, 1);
     if (!ctx) return -1;
     tls_conn_t *conn = NULL;
     if (route && route->host && route->host[0] && route->port) {
-        int sock = tcp_connect_host(route->host, route->port, 10);
+        int sock = tcp_connect_host(route->host, route->port, timeout_sec);
         if (sock >= 0) {
             int ok = (route->type == PROXY_SOCKS5)
-                ? socks5_handshake(sock, connect_host, 443, 10)
-                : http_connect_handshake(sock, connect_host, 443, 10);
+                ? socks5_handshake(sock, connect_host, 443, timeout_sec)
+                : http_connect_handshake(sock, connect_host, 443, timeout_sec);
             if (!ok) {
                 close(sock);
             } else {
-                conn = tls_attach_socket(ctx, sock, sni_host, 10);
+                conn = tls_attach_socket(ctx, sock, sni_host, timeout_sec);
             }
         }
     } else {
-        conn = tls_connect_sni(ctx, connect_host, sni_host, 443, 10);
+        conn = tls_connect_sni(ctx, connect_host, sni_host, 443, timeout_sec);
     }
     if (!conn) { tls_ctx_free(ctx); return -1; }
     int rc = http_request(conn, method, path, host_header, content_type,
@@ -481,35 +545,36 @@ static int client_attempt(const reg_route_t *route,
     return rc;
 }
 
-static atomic_int g_client_prefer_front = 0;
-
 /* One pass over the two control hosts (canonical + Cloudflare front). */
 static int client_attempt_hosts(const reg_route_t *route,
                                 const char *method, const char *path,
                                 const char *body, size_t body_len,
                                 const char *content_type, http_resp_t *resp) {
+    int direct = !route || !route->host || !route->host[0];
+    int canonical_timeout = direct ? REG_CANONICAL_PROBE_TIMEOUT_S : REG_CONTROL_TIMEOUT_S;
     if (!atomic_load(&g_client_prefer_front)) {
         int rc = client_attempt(route, EAPP_CLIENT_HOST, EAPP_CLIENT_HOST, method,
                                 path, body, body_len, content_type,
-                                EAPP_CLIENT_HOST, resp);
+                                EAPP_CLIENT_HOST, canonical_timeout, resp);
         if (rc == 0) return 0;
         http_resp_free(resp);
 
         rc = client_attempt(route, EAPP_CLIENT_FRONT, EAPP_CLIENT_FRONT, method,
                             path, body, body_len, content_type,
-                            EAPP_CLIENT_HOST, resp);
+                            EAPP_CLIENT_HOST, REG_CONTROL_TIMEOUT_S, resp);
         if (rc == 0) atomic_store(&g_client_prefer_front, 1);
         return rc;
     }
 
     int rc = client_attempt(route, EAPP_CLIENT_FRONT, EAPP_CLIENT_FRONT, method,
                             path, body, body_len, content_type,
-                            EAPP_CLIENT_HOST, resp);
+                            EAPP_CLIENT_HOST, REG_CONTROL_TIMEOUT_S, resp);
     if (rc == 0) return 0;
     http_resp_free(resp);
 
     rc = client_attempt(route, EAPP_CLIENT_HOST, EAPP_CLIENT_HOST, method, path,
-                        body, body_len, content_type, EAPP_CLIENT_HOST, resp);
+                        body, body_len, content_type, EAPP_CLIENT_HOST,
+                        REG_CONTROL_TIMEOUT_S, resp);
     if (rc == 0) atomic_store(&g_client_prefer_front, 0);
     return rc;
 }
