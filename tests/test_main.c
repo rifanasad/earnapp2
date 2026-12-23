@@ -1598,6 +1598,93 @@ static void test_files_registry_config(void) {
     CHECK(config_decode_cloud("====") == NULL, "cloud decode rejects all padding");
 }
 
+/* ===== Pass 6b: parallel registration_wait_linked pool ===== */
+
+static atomic_int g_lw_active;
+static atomic_int g_lw_max;
+static atomic_int g_lw_calls;
+
+static int lw_test_hook(const char *uuid) {
+    (void)uuid;
+    atomic_fetch_add(&g_lw_calls, 1);
+    int cur = atomic_fetch_add(&g_lw_active, 1) + 1;
+    int mx = atomic_load(&g_lw_max);
+    while (mx < cur &&
+           !atomic_compare_exchange_weak(&g_lw_max, &mx, cur)) { }
+    /* Hold all three queries until they overlap (bounded for the rare case
+     * worker threads could not be created) so they report linked together and
+     * exercise serialized promotion plus the exact goal cap. */
+    for (int i = 0; i < 300 && atomic_load(&g_lw_calls) < 3; i++)
+        usleep(10000);
+    atomic_fetch_sub(&g_lw_active, 1);
+    return 1;
+}
+
+static void test_registration_wait_linked_pool(void) {
+    char saved_cwd[512];
+    if (!getcwd(saved_cwd, sizeof(saved_cwd))) {
+        CHECK(0, "getcwd before link-wait test");
+        return;
+    }
+    char tmpl[] = "tests/tmp_linkwait_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL, "mkdtemp for link-wait test");
+    if (!dir) return;
+    if (chdir(dir) != 0) {
+        rmdir(dir);
+        CHECK(0, "chdir into link-wait temp dir");
+        return;
+    }
+
+    static const char PENDING[] =
+        "https://earnapp.com/r/sdk-node-link-a\n"
+        "https://earnapp.com/r/sdk-node-link-b\n"
+        "https://earnapp.com/r/sdk-node-link-c\n";
+    CHECK(file_write_all("wait_for_linked.txt", PENDING, sizeof(PENDING) - 1) == 0,
+          "seed wait_for_linked for pool test");
+    CHECK(file_write_all("nodes.txt", "", 0) == 0,
+          "seed empty nodes for pool test");
+
+    char *uuids[3] = {
+        "sdk-node-link-a", "sdk-node-link-b", "sdk-node-link-c"
+    };
+    atomic_store(&g_lw_active, 0);
+    atomic_store(&g_lw_max, 0);
+    atomic_store(&g_lw_calls, 0);
+    registration_set_link_test_hook(lw_test_hook);
+    int rc = registration_wait_linked(uuids, 3, 2);
+    registration_set_link_test_hook(NULL);
+
+    CHECK(rc == 0, "wait_linked reaches goal 2 (rc=%d)", rc);
+    CHECK(atomic_load(&g_lw_max) >= 3,
+          "wait_linked queries run in parallel (max_active=%d)",
+          atomic_load(&g_lw_max));
+    CHECK(atomic_load(&g_lw_calls) == 3,
+          "wait_linked checked all overlapping nodes before goal cap (calls=%d)",
+          atomic_load(&g_lw_calls));
+
+    node_registry_t reg = {0};
+    CHECK(registry_load("nodes.txt", &reg) == 0 && reg.count == 2,
+          "wait_linked promotes exactly goal=2 nodes (count=%zu)", reg.count);
+    char *pend = NULL;
+    size_t plen = 0;
+    CHECK(file_read_all("wait_for_linked.txt", &pend, &plen) == 0 && pend,
+          "read wait_for_linked after pool test");
+    size_t lines = 0;
+    if (pend) {
+        for (size_t i = 0; i < plen; i++)
+            if (pend[i] == '\n') lines++;
+        CHECK(lines == 1, "unpromoted node remains pending (lines=%zu)", lines);
+    }
+    free(pend);
+    registry_free(&reg);
+
+    unlink("wait_for_linked.txt");
+    unlink("nodes.txt");
+    chdir(saved_cwd);
+    rmdir(dir);
+}
+
 /* ===== Pass 7: state path resolution + legacy migration =====
  * eapp_state_init() flips a process-global and cannot be undone, so this runs
  * LAST — after every test that depends on the CWD-relative fallback accessors.
@@ -1705,6 +1792,7 @@ int main(void) {
     test_proxy_bootstrap_shutdown();
     test_shutdown_predicates();
     test_files_registry_config();
+    test_registration_wait_linked_pool();
     test_eapp_state_paths();   /* last: flips the global state-path switch */
 
     printf("tests: %d passed, %d failed\n", g_pass, g_fail);

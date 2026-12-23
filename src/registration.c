@@ -278,56 +278,88 @@ static int json_has_key(json_value_t *obj, const char *key) {
 
 /* ---- is_linked: whether the user has linked this node to their account ---- */
 
-/* Direct /is_linked polls reuse one verified keep-alive TLS connection. Before
- * this each check paid a fresh TLS handshake (~1-3s), which made -n detection
- * sluggish. Serialized by a mutex so the connection is only used by one query
- * at a time; stale peer-closed sockets are replaced and retried once. */
-static pthread_mutex_t g_link_conn_mu = PTHREAD_MUTEX_INITIALIZER;
-static tls_ctx_t *g_link_ctx;
-static tls_conn_t *g_link_conn;
+/* /is_linked looks up one uuid per request, so a large -n run needs many
+ * queries. Each caller keeps a verified keep-alive TLS connection (avoiding a
+ * fresh handshake per check), while registration_wait_linked fans queries out
+ * over a small worker pool. The global start interval is adaptive: it begins
+ * at 2 queries/s and ramps down to 250ms spacing while 200s keep flowing, but
+ * any 429 doubles the interval and pauses everyone (with Retry-After/exponential
+ * cooldown) so we stay within the server's limit instead of hammering through
+ * it. A 4-worker pool hides response latency; it never exceeds the gate rate. */
+#define LINK_MIN_INTERVAL_MS     250
+#define LINK_START_INTERVAL_MS   500
+#define LINK_MAX_INTERVAL_MS     8000
+#define LINK_RETRY_PAUSE_MS      1000
+#define LINK_429_BASE_MS         2000
+#define LINK_COOLDOWN_CEILING_MS 600000
+#define LINK_WORKERS             4
 
-static void link_conn_drop_locked(void) {
-    if (g_link_conn) {
-        tls_close(g_link_conn);
-        g_link_conn = NULL;
+static atomic_uint_least64_t g_link_cooldown_until_ms = 0;
+static atomic_uint g_link_consec_429 = 0;
+static atomic_int g_link_interval_ms = LINK_START_INTERVAL_MS;
+static pthread_mutex_t g_link_gate_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_link_last_start_ms = 0;
+static pthread_mutex_t g_link_429_mu = PTHREAD_MUTEX_INITIALIZER;
+
+typedef struct {
+    tls_ctx_t *ctx;
+    tls_conn_t *conn;
+} link_client_t;
+
+static void link_client_close(link_client_t *c) {
+    if (c->conn) {
+        tls_close(c->conn);
+        c->conn = NULL;
+    }
+    if (c->ctx) {
+        tls_ctx_free(c->ctx);
+        c->ctx = NULL;
     }
 }
 
-static int link_conn_open_locked(void) {
-    if (g_link_conn) return 0;
-    if (!g_link_ctx) {
-        g_link_ctx = tls_ctx_create(1, 1);
-        if (!g_link_ctx) return -1;
+static int link_client_open(link_client_t *c) {
+    if (c->conn) return 0;
+    if (!c->ctx) {
+        c->ctx = tls_ctx_create(1, 1);
+        if (!c->ctx) return -1;
     }
     int first_front = atomic_load(&g_client_prefer_front) ? 1 : 0;
     const char *host1 = first_front ? EAPP_CLIENT_FRONT : EAPP_CLIENT_HOST;
     int timeout1 = first_front ? REG_CONTROL_TIMEOUT_S : REG_CANONICAL_PROBE_TIMEOUT_S;
-    g_link_conn = tls_connect_sni(g_link_ctx, host1, host1, 443, timeout1);
-    if (g_link_conn) return 0;
+    c->conn = tls_connect_sni(c->ctx, host1, host1, 443, timeout1);
+    if (c->conn) return 0;
     if (daemon_shutting_down()) return -1;
 
     int second_front = !first_front;
     const char *host2 = second_front ? EAPP_CLIENT_FRONT : EAPP_CLIENT_HOST;
-    g_link_conn = tls_connect_sni(g_link_ctx, host2, host2, 443, REG_CONTROL_TIMEOUT_S);
-    if (!g_link_conn) return -1;
+    c->conn = tls_connect_sni(c->ctx, host2, host2, 443, REG_CONTROL_TIMEOUT_S);
+    if (!c->conn) return -1;
     atomic_store(&g_client_prefer_front, second_front);
     return 0;
 }
 
-static int link_conn_get_locked(const char *path, http_resp_t *resp) {
+/* One HTTP request on the caller's kept-alive connection. A stale peer-closed
+ * socket is dropped and the request retried once on a fresh connection. */
+static int link_client_get(link_client_t *c, const char *path, http_resp_t *resp) {
     for (int attempt = 0; attempt < 2; attempt++) {
-        int had_conn = (g_link_conn != NULL);
-        if (link_conn_open_locked() != 0) return -1;
+        int had_conn = (c->conn != NULL);
+        if (link_client_open(c) != 0) return -1;
         int reusable = 0;
-        int rc = http_request_keepalive(g_link_conn, "GET", path, EAPP_CLIENT_HOST,
+        int rc = http_request_keepalive(c->conn, "GET", path, EAPP_CLIENT_HOST,
                                         NULL, NULL, 0, EAPP_UA,
                                         &reusable, resp);
         if (rc == 0) {
-            if (!reusable) link_conn_drop_locked();
+            if (!reusable) {
+                tls_close(c->conn);
+                c->conn = NULL;
+            }
             return 0;
         }
         http_resp_free(resp);
-        link_conn_drop_locked();
+        if (c->conn) {
+            tls_close(c->conn);
+            c->conn = NULL;
+        }
         /* A kept-alive peer may have closed the idle socket: reconnect once.
          * A fresh connect/request failure is returned for caller backoff. */
         if (!had_conn || daemon_shutting_down()) return -1;
@@ -335,7 +367,114 @@ static int link_conn_get_locked(const char *path, http_resp_t *resp) {
     return -1;
 }
 
-int node_is_linked(const char *uuid, char *user_out, size_t user_len) {
+/* In-flight siblings can all come back 429 from the same throttle burst; only
+ * the first one of a wave extends the cooldown and backs off the interval. */
+static void link_note_429(const http_resp_t *resp) {
+    pthread_mutex_lock(&g_link_429_mu);
+    uint64_t now = time_ms();
+    uint64_t cd = atomic_load_explicit(&g_link_cooldown_until_ms,
+                                       memory_order_relaxed);
+    if (now < cd) {
+        pthread_mutex_unlock(&g_link_429_mu);
+        return;
+    }
+    unsigned n = atomic_fetch_add_explicit(&g_link_consec_429, 1,
+                                           memory_order_relaxed) + 1;
+    long backoff = LINK_429_BASE_MS;
+    for (unsigned i = 1; i < n && backoff < LINK_COOLDOWN_CEILING_MS; i++) {
+        backoff *= 2;
+        if (backoff > LINK_COOLDOWN_CEILING_MS) backoff = LINK_COOLDOWN_CEILING_MS;
+    }
+    long retry_after = parse_retry_after_ms(resp);
+    if (retry_after > backoff) backoff = retry_after;
+    if (backoff > LINK_COOLDOWN_CEILING_MS) backoff = LINK_COOLDOWN_CEILING_MS;
+    uint64_t want = now + (uint64_t)backoff;
+    atomic_store_explicit(&g_link_cooldown_until_ms, want, memory_order_relaxed);
+    int interval = atomic_load_explicit(&g_link_interval_ms, memory_order_relaxed);
+    interval *= 2;
+    if (interval > LINK_MAX_INTERVAL_MS) interval = LINK_MAX_INTERVAL_MS;
+    atomic_store_explicit(&g_link_interval_ms, interval, memory_order_relaxed);
+    pthread_mutex_unlock(&g_link_429_mu);
+    log_debug("is_linked throttled (429), link polling paused %ld ms (spacing %d ms)",
+              backoff, interval);
+}
+
+/* Successful queries gently tighten the spacing back toward LINK_MIN_INTERVAL_MS. */
+static void link_note_success(void) {
+    pthread_mutex_lock(&g_link_429_mu);
+    if (time_ms() < atomic_load_explicit(&g_link_cooldown_until_ms,
+                                         memory_order_relaxed)) {
+        pthread_mutex_unlock(&g_link_429_mu);
+        return;
+    }
+    atomic_store_explicit(&g_link_consec_429, 0, memory_order_relaxed);
+    int cur = atomic_load_explicit(&g_link_interval_ms, memory_order_relaxed);
+    if (cur > LINK_MIN_INTERVAL_MS) {
+        int step = cur / 16;
+        if (step < 10) step = 10;
+        int next = cur - step;
+        if (next < LINK_MIN_INTERVAL_MS) next = LINK_MIN_INTERVAL_MS;
+        atomic_store_explicit(&g_link_interval_ms, next, memory_order_relaxed);
+    }
+    pthread_mutex_unlock(&g_link_429_mu);
+}
+
+static void link_wait_cooldown(void) {
+    for (;;) {
+        if (daemon_shutting_down()) return;
+        uint64_t now = time_ms();
+        uint64_t cd = atomic_load_explicit(&g_link_cooldown_until_ms,
+                                           memory_order_relaxed);
+        if (now >= cd) break;
+        uint64_t wait = cd - now;
+        if (wait > 500) wait = 500;
+        if (reg_sleep_ms((long)wait)) return;
+    }
+}
+
+/* Global start pacing for link queries plus both the registration and link
+ * 429 cooldowns. The last actual start (not a pre-reserved future slot) is
+ * tracked, so workers waiting out a cooldown cannot all fire at once when it
+ * lifts; after the first they re-space by the current adaptive interval.
+ * Returns -1 on shutdown. */
+static int link_gate_slot(void) {
+    for (;;) {
+        if (daemon_shutting_down()) return -1;
+        reg_wait_cooldown();
+        if (daemon_shutting_down()) return -1;
+        link_wait_cooldown();
+        if (daemon_shutting_down()) return -1;
+
+        uint64_t now = time_ms();
+        uint64_t cd = atomic_load_explicit(&g_link_cooldown_until_ms,
+                                           memory_order_relaxed);
+        if (now < cd) continue;
+        pthread_mutex_lock(&g_link_gate_mu);
+        now = time_ms();
+        cd = atomic_load_explicit(&g_link_cooldown_until_ms,
+                                  memory_order_relaxed);
+        int interval = atomic_load_explicit(&g_link_interval_ms, memory_order_relaxed);
+        if (interval < LINK_MIN_INTERVAL_MS) interval = LINK_MIN_INTERVAL_MS;
+        if (interval > LINK_MAX_INTERVAL_MS) interval = LINK_MAX_INTERVAL_MS;
+        uint64_t earliest = g_link_last_start_ms + (uint64_t)interval;
+        if (now < cd) {
+            pthread_mutex_unlock(&g_link_gate_mu);
+            continue;
+        }
+        if (g_link_last_start_ms && now < earliest) {
+            uint64_t wait = earliest - now;
+            pthread_mutex_unlock(&g_link_gate_mu);
+            if (reg_sleep_ms((long)wait)) return -1;
+            continue;
+        }
+        g_link_last_start_ms = now;
+        pthread_mutex_unlock(&g_link_gate_mu);
+        return daemon_shutting_down() ? -1 : 0;
+    }
+}
+
+static int link_client_lookup(link_client_t *c, const char *uuid,
+                              char *user_out, size_t user_len) {
     if (user_out && user_len) user_out[0] = '\0';
     if (!uuid || !uuid[0]) return -1;
 
@@ -346,13 +485,21 @@ int node_is_linked(const char *uuid, char *user_out, size_t user_len) {
     if (pl <= 0 || pl >= (int)sizeof(path)) return -1;
 
     http_resp_t resp = {0};
-    pthread_mutex_lock(&g_link_conn_mu);
-    int rc = link_conn_get_locked(path, &resp);
-    pthread_mutex_unlock(&g_link_conn_mu);
-    if (rc != 0 || resp.status_code != 200 || resp.body.len == 0 || !resp.body.data) {
+    int rc = link_client_get(c, path, &resp);
+    if (rc != 0) {
         http_resp_free(&resp);
         return -1;
     }
+    if (resp.status_code == 429) {
+        link_note_429(&resp);
+        http_resp_free(&resp);
+        return -1;
+    }
+    if (resp.status_code != 200 || resp.body.len == 0 || !resp.body.data) {
+        http_resp_free(&resp);
+        return -1;
+    }
+    link_note_success();
 
     int linked = -1;
     json_value_t *root = json_parse(resp.body.data);
@@ -366,6 +513,22 @@ int node_is_linked(const char *uuid, char *user_out, size_t user_len) {
     json_free(root);
     http_resp_free(&resp);
     return linked;
+}
+
+/* Default single connection used by node_is_linked() callers outside the -n
+ * wait pool (e.g. the startup link gate). Serialized so it is safe if called
+ * from multiple threads; registration_wait_linked gives each worker its own
+ * link_client_t instead of contending on this lock. */
+static pthread_mutex_t g_link_conn_mu = PTHREAD_MUTEX_INITIALIZER;
+static link_client_t g_link_default;
+
+int node_is_linked(const char *uuid, char *user_out, size_t user_len) {
+    if (user_out && user_len) user_out[0] = '\0';
+    if (!uuid || !uuid[0]) return -1;
+    pthread_mutex_lock(&g_link_conn_mu);
+    int rc = link_client_lookup(&g_link_default, uuid, user_out, user_len);
+    pthread_mutex_unlock(&g_link_conn_mu);
+    return rc;
 }
 
 /* ---- Linked-node registry invariant ----
@@ -442,52 +605,144 @@ int registration_promote_linked(const char *uuid) {
     return 0;
 }
 
-/* One link query with 250ms spacing between calls (same cadence as the startup
- * link gate) and a single retry after a short pause when the API errors. */
-static int link_query_paced(const char *uuid, int *did_call) {
-    if (*did_call && reg_sleep_ms(250)) return -1;
-    *did_call = 1;
-    int st = node_is_linked(uuid, NULL, 0);
-    if (st < 0 && !daemon_shutting_down() && reg_sleep_ms(1000) == 0)
-        st = node_is_linked(uuid, NULL, 0);
-    return st;
+/* Test seam: lets unit tests drive registration_wait_linked()'s worker pool
+ * and promotion path without live network calls. NULL restores real checks. */
+static int (*g_link_test_hook)(const char *uuid) = NULL;
+
+void registration_set_link_test_hook(int (*fn)(const char *uuid)) {
+    g_link_test_hook = fn;
 }
 
-/* Poll the -n run's uuids (pending + new) until `goal` of them are linked.
- * Checks are serial with 250ms spacing (same polite cadence as the startup
- * link gate) and pause behind any active registration 429 cooldown;
- * already-linked uuids are skipped on later passes, so the cost drops as the
- * user links them. A node is promoted into nodes.txt ONLY when /is_linked
- * confirms it (1); a check that errors (-1) is treated as unknown and retried
- * on the next pass. Returns 0 when goal is reached, -1 on shutdown (Ctrl-C). */
-int registration_wait_linked(char **uuids, int n, int goal) {
-    if (!uuids || n <= 0) return 0;
-    if (goal <= 0 || goal > n) goal = n;
-    char *linked = calloc((size_t)n, 1);
-    if (!linked) return -1;
-    int done = 0, did_query = 0;
-    while (!daemon_shutting_down() && done < goal) {
-        for (int i = 0; i < n && done < goal; i++) {
-            if (linked[i]) continue;
-            reg_wait_cooldown();
-            if (daemon_shutting_down()) break;
-            int st = link_query_paced(uuids[i], &did_query);
+/* One link query, with the adaptive start pacing and one retry after a short
+ * pause when the API errors. Both attempts go through link_gate_slot() so
+ * concurrent workers never bunch requests together. */
+static int link_query_once(link_client_t *client, const char *uuid) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (link_gate_slot() != 0 || daemon_shutting_down()) return -1;
+        int st = g_link_test_hook ? g_link_test_hook(uuid)
+                                  : link_client_lookup(client, uuid, NULL, 0);
+        if (st >= 0) return st;
+        if (attempt == 0 && reg_sleep_ms(LINK_RETRY_PAUSE_MS)) return -1;
+    }
+    return -1;
+}
+
+typedef struct {
+    char **uuids;
+    int n;
+    int goal;
+    unsigned char *linked;
+    atomic_int done;
+    atomic_int stop;
+    pthread_mutex_t promote_mu;
+} link_wait_ctx_t;
+
+typedef struct {
+    link_wait_ctx_t *ctx;
+    int wid;
+    int nworkers;
+} link_wait_arg_t;
+
+/* Each worker owns one fixed stripe of indices for the whole run, so linked[]
+ * entries are only mutated by their owner. Promotions and logs are serialized
+ * by promote_mu because registry_save / wait_for_linked rewrites must not race. */
+static void link_wait_run(link_wait_ctx_t *ctx, int wid, int nworkers) {
+    link_client_t client = {0};
+    while (!daemon_shutting_down() && !atomic_load(&ctx->stop) &&
+           atomic_load(&ctx->done) < ctx->goal) {
+        for (int i = wid; i < ctx->n && atomic_load(&ctx->done) < ctx->goal; i += nworkers) {
+            if (ctx->linked[i]) continue;
+            int st = link_query_once(&client, ctx->uuids[i]);
+            if (atomic_load(&ctx->stop) || daemon_shutting_down()) break;
+            /* Another in-flight worker may have just reached goal: do not
+             * promote extra uuids beyond the requested count. */
+            if (atomic_load(&ctx->done) >= ctx->goal) break;
             if (st == 1) {
-                if (registration_promote_linked(uuids[i]) == 0) {
-                    linked[i] = 1;
-                    done++;
-                    log_info("Node linked (%d/%d): %s", done, goal, uuids[i]);
-                } else {
-                    log_warn("Node %s is linked but could not be saved to %s; retrying",
-                             uuids[i], EAPP_REGISTRY_FILE);
+                pthread_mutex_lock(&ctx->promote_mu);
+                /* Re-check under the lock: siblings that finished at the same
+                 * time may have already reached goal while we waited. */
+                if (atomic_load(&ctx->done) >= ctx->goal) {
+                    pthread_mutex_unlock(&ctx->promote_mu);
+                    break;
                 }
+                if (!ctx->linked[i]) {
+                    if (registration_promote_linked(ctx->uuids[i]) == 0) {
+                        ctx->linked[i] = 1;
+                        int d = atomic_fetch_add(&ctx->done, 1) + 1;
+                        log_info("Node linked (%d/%d): %s", d, ctx->goal, ctx->uuids[i]);
+                    } else {
+                        log_warn("Node %s is linked but could not be saved to %s; retrying",
+                                 ctx->uuids[i], EAPP_REGISTRY_FILE);
+                    }
+                }
+                pthread_mutex_unlock(&ctx->promote_mu);
             }
             /* st == 0 (not yet linked) or -1 (unknown): re-check next pass. */
         }
-        if (done >= goal || daemon_shutting_down()) break;
+        if (atomic_load(&ctx->done) >= ctx->goal) break;
         if (reg_sleep_ms(2000)) break;       /* inter-pass pause, Ctrl-C aware */
     }
-    free(linked);
+    link_client_close(&client);
+}
+
+static void *link_wait_thread(void *arg) {
+    link_wait_arg_t *a = (link_wait_arg_t *)arg;
+    link_wait_run(a->ctx, a->wid, a->nworkers);
+    return NULL;
+}
+
+/* Poll the -n run's uuids (pending + new) until `goal` of them are linked.
+ * A small worker pool keeps up to LINK_WORKERS keep-alive TLS connections in
+ * flight while a shared gate paces query starts (adaptive spacing between
+ * 250ms and 8s, widening on 429/Retry-After and tightening after success).
+ * Already-linked uuids are skipped on later passes. A node is promoted into
+ * nodes.txt ONLY when /is_linked confirms it (1); a check that errors (-1) is
+ * treated as unknown and retried. Returns 0 when goal is reached, -1 on
+ * shutdown (Ctrl-C). */
+int registration_wait_linked(char **uuids, int n, int goal) {
+    if (!uuids || n <= 0) return 0;
+    if (goal <= 0 || goal > n) goal = n;
+    link_wait_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.uuids = uuids;
+    ctx.n = n;
+    ctx.goal = goal;
+    ctx.linked = calloc((size_t)n, 1);
+    if (!ctx.linked) return -1;
+    atomic_init(&ctx.done, 0);
+    atomic_init(&ctx.stop, 0);
+    pthread_mutex_init(&ctx.promote_mu, NULL);
+
+    int workers = n < LINK_WORKERS ? n : LINK_WORKERS;
+    if (workers < 1) workers = 1;
+    pthread_t tids[LINK_WORKERS];
+    link_wait_arg_t args[LINK_WORKERS];
+    int started = 0;
+    for (int i = 0; i < workers; i++) {
+        args[i].ctx = &ctx;
+        args[i].wid = i;
+        args[i].nworkers = workers;
+        if (pthread_create(&tids[i], NULL, link_wait_thread, &args[i]) == 0)
+            started++;
+        else
+            break;
+    }
+    if (started == workers) {
+        for (int i = 0; i < started; i++) pthread_join(tids[i], NULL);
+    } else {
+        /* Rare resource failure: stop partial threads and run every stripe in
+         * this thread, skipping whatever already got promoted. */
+        atomic_store(&ctx.stop, 1);
+        for (int i = 0; i < started; i++) pthread_join(tids[i], NULL);
+        if (!daemon_shutting_down() && atomic_load(&ctx.done) < ctx.goal) {
+            atomic_store(&ctx.stop, 0);
+            link_wait_run(&ctx, 0, 1);
+        }
+    }
+
+    int done = atomic_load(&ctx.done);
+    free(ctx.linked);
+    pthread_mutex_destroy(&ctx.promote_mu);
     if (done >= goal && !daemon_shutting_down()) {
         if (goal == n) log_info("All %d nodes are linked.", n);
         else log_info("%d requested node(s) are linked.", goal);

@@ -439,14 +439,20 @@ int registration_daemon(int count, int max_workers);
  * Returns 0 if the registry was saved, -1 on error. */
 int registration_promote_linked(const char *uuid);
 /* Poll `n` caller-owned uuids (pending + newly registered) until `goal` of
- * them are linked (goal <= n; usually min(requested, n)). Checks are serial
- * with 250ms spacing (same polite cadence as the startup link gate) and pause
- * behind any active registration 429 cooldown; already-linked uuids are
- * skipped on later passes. Each node is promoted into nodes.txt ONLY when
- * /is_linked confirms it (1); a check error (-1) is treated as unknown and
- * retried next pass. Reports "Node linked (linked/goal): uuid". Returns 0
- * when goal reached, -1 on shutdown (Ctrl-C). Used by the -n flow. */
+ * them are linked (goal <= n; usually min(requested, n)). A small worker pool
+ * keeps keep-alive /is_linked queries in flight while a shared adaptive gate
+ * paces starts (250ms..8s, widening on 429/Retry-After and pausing behind the
+ * registration cooldown); already-linked uuids are skipped on later passes.
+ * Each node is promoted into nodes.txt ONLY when /is_linked confirms it (1);
+ * a check error (-1) is treated as unknown and retried next pass. Reports
+ * "Node linked (linked/goal): uuid". Returns 0 when goal reached, -1 on
+ * shutdown (Ctrl-C). Used by the -n flow. */
 int registration_wait_linked(char **uuids, int n, int goal);
+/* Test seam for registration_wait_linked(): when non-NULL, each link query is
+ * answered by fn(uuid) (1 linked, 0 not linked, -1 error) instead of network;
+ * NULL restores the real /is_linked client. Pacing, retries, promotion and
+ * file updates all stay real. */
+void registration_set_link_test_hook(int (*fn)(const char *uuid));
 int register_node(const char *uuid, proxy_type_t ptype, const char *phost, uint16_t pport,
                   char *url_out, size_t url_len);
 char *generate_uuid(void);
