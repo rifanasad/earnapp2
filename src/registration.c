@@ -323,7 +323,7 @@ int registration_wait_linked(char **uuids, int n) {
             if (st == 1) {
                 linked[i] = 1;
                 linked_count++;
-                log_info("Node linked (%d/%d)", linked_count, n);
+                log_info("Node linked (%d/%d): %s", linked_count, n, uuids[i]);
             }
             /* st == 0 (not yet linked) or -1 (unknown): re-check next pass. */
         }
@@ -448,6 +448,7 @@ typedef struct {
     int max_failures;
     int *failures;
     int *successes;
+    atomic_int *claimed;      /* reserved registration slots (anti-overshoot) */
     pthread_mutex_t *mutex;
     node_registry_t *registry;
 } reg_daemon_args_t;
@@ -464,11 +465,26 @@ static void *reg_worker(void *arg) {
         }
         pthread_mutex_unlock(args->mutex);
 
+        /* Reserve a registration slot atomically BEFORE registering. Without
+         * this the check-then-register raced: up to `workers` threads could all
+         * pass the successes>=target check and over-register (e.g. -n 4 -> 6).
+         * The claim is released on any non-success, so failed/throttled attempts
+         * do not consume the target. */
+        if (atomic_fetch_add_explicit(args->claimed, 1, memory_order_relaxed)
+                >= args->target_nodes) {
+            atomic_fetch_sub_explicit(args->claimed, 1, memory_order_relaxed);
+            break;
+        }
+
         /* A fresh uuid is generated per attempt, so a uuid that failed a
          * transient check is abandoned and re-registered as new; server-side
          * duplicates can accumulate. Pre-existing behaviour, unchanged here. */
         char *uuid = generate_uuid();
-        if (!uuid) { reg_sleep_ms(500); continue; }
+        if (!uuid) {
+            atomic_fetch_sub_explicit(args->claimed, 1, memory_order_relaxed);
+            reg_sleep_ms(500);
+            continue;
+        }
         char url[512];
 
         int ret = register_node(uuid, PROXY_HTTP, NULL, 0, url, sizeof(url));
@@ -480,15 +496,18 @@ static void *reg_worker(void *arg) {
             file_append_line(EAPP_NEW_NODE_URLS_FILE, url);
             log_debug("Daemon: registered %s (%d/%d)", uuid,
                       *args->successes, args->target_nodes);
-        } else if (ret == -2) {
-            /* Rate-limited (429) or give-up ceiling: NOT a genuine failure, so it
-             * does not consume the failure budget. The global cooldown paces the
-             * next attempt; the uuid is simply retried fresh. */
-            log_debug("Daemon: throttled (rate-limited), will retry");
         } else {
-            (*args->failures)++;
-            log_warn("Daemon: registration failed (%d/%d failures)",
-                     *args->failures, args->max_failures);
+            /* Release the reserved slot. -2 (throttled / give-up) is not a
+             * genuine failure and does not consume the failure budget; the
+             * global cooldown paces the next attempt. */
+            atomic_fetch_sub_explicit(args->claimed, 1, memory_order_relaxed);
+            if (ret == -2) {
+                log_debug("Daemon: throttled (rate-limited), will retry");
+            } else {
+                (*args->failures)++;
+                log_warn("Daemon: registration failed (%d/%d failures)",
+                         *args->failures, args->max_failures);
+            }
         }
         pthread_mutex_unlock(args->mutex);
 
@@ -525,6 +544,7 @@ int registration_daemon(int target_nodes, int max_workers) {
     int remaining = target_nodes - existing;
     int failures = 0;
     int successes = 0;
+    atomic_int claimed = 0;   /* reserved slots; caps total registrations at remaining */
     pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 
     int workers = max_workers;
@@ -548,6 +568,7 @@ int registration_daemon(int target_nodes, int max_workers) {
         args[i].max_failures = (remaining >= 10) ? remaining * 2 : 10;
         args[i].failures = &failures;
         args[i].successes = &successes;
+        args[i].claimed = &claimed;
         args[i].mutex = &mutex;
         args[i].registry = &registry;
         if (pthread_create(&threads[i], NULL, reg_worker, &args[i]) == 0)
