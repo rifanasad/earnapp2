@@ -223,9 +223,10 @@ int main(int argc, char **argv) {
          * wait_for_linked.txt parks claim URLs of registered-but-unlinked
          * nodes: show up to N of them immediately, register ONLY the
          * shortfall so at least N unlinked nodes are available (nothing when
-         * >= N are already pending), print new claim URLs, then wait until N
-         * of them are linked. Each node is promoted from wait_for_linked.txt
-         * into nodes.txt only when /is_linked confirms it. */
+         * >= N are already pending), print new claim URLs, then wait until
+         * the N displayed/new nodes are linked. Each node is promoted from
+         * wait_for_linked.txt into nodes.txt only when /is_linked confirms
+         * it; hidden pending entries are left for later -n runs. */
         struct stat stbuf;
         if (stat(EAPP_WAIT_LINKED_FILE, &stbuf) == 0 && stbuf.st_size > 0) {
             /* Guarantee a newline boundary before this run appends. A legacy
@@ -246,15 +247,15 @@ int main(int argc, char **argv) {
         int n_pending = 0;
         char **pending_uuids = collect_new_node_uuids(0, &n_pending);
         n_pending = dedupe_uuids(pending_uuids, n_pending);
+        int wait_pending = n_pending < new_nodes ? n_pending : new_nodes;
         if (n_pending > 0) {
-            int show_pending = n_pending < new_nodes ? n_pending : new_nodes;
-            if (show_pending < n_pending)
+            if (wait_pending < n_pending)
                 log_info("Pending unlinked node(s) from %s (showing %d of %d):",
-                         EAPP_WAIT_LINKED_FILE, show_pending, n_pending);
+                         EAPP_WAIT_LINKED_FILE, wait_pending, n_pending);
             else
                 log_info("Pending unlinked node(s) from %s (%d):",
                          EAPP_WAIT_LINKED_FILE, n_pending);
-            for (int i = 0; i < show_pending; i++)
+            for (int i = 0; i < wait_pending; i++)
                 log_info("  https://earnapp.com/r/%s", pending_uuids[i]);
         }
 
@@ -294,7 +295,10 @@ int main(int argc, char **argv) {
                 log_info("  https://earnapp.com/r/%s", new_uuids[i]);
         }
 
-        int total = n_pending + n_new;
+        /* Only track the displayed pending URLs plus any newly registered
+         * ones. Scanning all hidden pending entries each pass made a link
+         * done mid-pass take minutes to notice (and starved the API). */
+        int total = wait_pending + n_new;
         char **all = calloc((size_t)total, sizeof(char *));
         if (!all) {
             log_error("Out of memory preparing link wait");
@@ -304,12 +308,11 @@ int main(int argc, char **argv) {
             free(new_uuids);
             return 1;
         }
-        for (int i = 0; i < n_pending; i++) all[i] = pending_uuids[i];
-        for (int i = 0; i < n_new; i++) all[n_pending + i] = new_uuids[i];
+        for (int i = 0; i < wait_pending; i++) all[i] = pending_uuids[i];
+        for (int i = 0; i < n_new; i++) all[wait_pending + i] = new_uuids[i];
 
-        int goal = total < new_nodes ? total : new_nodes;
-        log_info("Waiting for the nodes to be linked (Ctrl-C to stop)...");
-        registration_wait_linked(all, total, goal);
+        log_info("Waiting for %d node(s) to be linked (Ctrl-C to stop)...", total);
+        registration_wait_linked(all, total, total);
 
         free(all);
         for (int i = 0; i < n_pending; i++) free(pending_uuids ? pending_uuids[i] : NULL);
