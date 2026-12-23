@@ -2,8 +2,9 @@
  *
  * Flags (kept compatible with the old daemon so existing service units work):
  *   -n N, --new N     ensure N unlinked nodes: reuse pending claim URLs from
- *                     wait_for_linked.txt, register only the shortfall, print
- *                     claim URLs, wait until linked, then exit
+ *                     wait_for_linked.txt (show up to N of them), register
+ *                     only the shortfall, print new claim URLs, wait until
+ *                     linked, then exit
  *   -c CC, --country CC  allow-list a single ISO 3166-1 alpha-2 country, e.g. -c US
  *   --direct          run without a proxy (home IP) — disabled by default here
  *
@@ -31,9 +32,9 @@
 static void usage(const char *prog) {
     fprintf(stderr,
         "Usage: %s [options]\n"
-        "  -n N, --new N      ensure N unlinked nodes (show pending URLs from\n"
-        "                     wait_for_linked.txt, register only the shortfall,\n"
-        "                     wait until linked, then exit)\n"
+        "  -n N, --new N      ensure N unlinked nodes (show up to N pending\n"
+        "                     URLs from wait_for_linked.txt, register only the\n"
+        "                     shortfall, wait until linked, then exit)\n"
         "  -c CC, --country CC  only accept exits from this ISO country (e.g. US)\n"
         "  --direct           use home IP directly (no proxy)\n"
         "  -nf, --nodes-file P   nodes file path (default ~/.earnapp/nodes.txt)\n"
@@ -220,11 +221,11 @@ int main(int argc, char **argv) {
     if (new_nodes > 0) {
         /* -n is REGISTRATION-ONLY and reuses pending unlinked nodes.
          * wait_for_linked.txt parks claim URLs of registered-but-unlinked
-         * nodes: show them immediately, register ONLY the shortfall so at
-         * least N unlinked nodes are available (nothing when >= N are already
-         * pending), print new claim URLs, then wait until N of them are
-         * linked. Each node is promoted from wait_for_linked.txt into nodes.txt
-         * only when /is_linked confirms it. */
+         * nodes: show up to N of them immediately, register ONLY the
+         * shortfall so at least N unlinked nodes are available (nothing when
+         * >= N are already pending), print new claim URLs, then wait until N
+         * of them are linked. Each node is promoted from wait_for_linked.txt
+         * into nodes.txt only when /is_linked confirms it. */
         struct stat stbuf;
         if (stat(EAPP_WAIT_LINKED_FILE, &stbuf) == 0 && stbuf.st_size > 0) {
             /* Guarantee a newline boundary before this run appends. A legacy
@@ -246,9 +247,14 @@ int main(int argc, char **argv) {
         char **pending_uuids = collect_new_node_uuids(0, &n_pending);
         n_pending = dedupe_uuids(pending_uuids, n_pending);
         if (n_pending > 0) {
-            log_info("Pending unlinked node(s) from %s (%d):",
-                     EAPP_WAIT_LINKED_FILE, n_pending);
-            for (int i = 0; i < n_pending; i++)
+            int show_pending = n_pending < new_nodes ? n_pending : new_nodes;
+            if (show_pending < n_pending)
+                log_info("Pending unlinked node(s) from %s (showing %d of %d):",
+                         EAPP_WAIT_LINKED_FILE, show_pending, n_pending);
+            else
+                log_info("Pending unlinked node(s) from %s (%d):",
+                         EAPP_WAIT_LINKED_FILE, n_pending);
+            for (int i = 0; i < show_pending; i++)
                 log_info("  https://earnapp.com/r/%s", pending_uuids[i]);
         }
 
