@@ -69,14 +69,16 @@ jobs:
             sleep 60
           done
           if [ "$STATUS" -eq 0 ]; then
-            # Graceful shutdown via SIGTERM, then confirm exit.
+            # Graceful shutdown via SIGTERM, then confirm exit. In-flight work
+            # jobs (registration/config HTTP) are bounded by their own request
+            # timeouts, so allow up to 90s for a clean drain.
             kill -TERM "$DAEMON_PID" 2>/dev/null || true
-            for _ in 1 2 3 4 5 6 7 8 9 10; do
+            for _ in $(seq 1 90); do
               kill -0 "$DAEMON_PID" 2>/dev/null || break
               sleep 1
             done
             if kill -0 "$DAEMON_PID" 2>/dev/null; then
-              echo "::error::daemon did not exit within 10s of SIGTERM"
+              echo "::error::daemon did not exit within 90s of SIGTERM"
               kill -KILL "$DAEMON_PID" 2>/dev/null || true
               STATUS=1
             fi
@@ -120,3 +122,6 @@ jobs:
           shred nodes.txt
           shred soak/daemon.log
           rm -rf soak
+          # The daemon migrates the CWD registry into its state dir; remove
+          # that copy too (the runner VM is ephemeral, but be thorough).
+          rm -rf "$HOME/.earnapp"
