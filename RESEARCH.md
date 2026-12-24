@@ -94,6 +94,7 @@ Server **baru mengirim job kalau device melaporkan status menguntungkan**:
 | 8 | Relay policy asli hanya blokir TCP 25 + RFC1918/reserved | `tun` ke host publik sembarang wajar |
 | 9 | Server identifikasi: `uWebSockets: 20`, cert `CN=*.luminatinet.com` | fingerprint fingerprint |
 | 10 | `client.earnapp.com/is_ip_blocked` → `{"ip_blocked":false}` (IP kita hari ini) | gate IP kita sendiri belum blok |
+| 11 | `tunnel_init_decline` on-wire (soak Actions 2026-12, IP datacenter GitHub): `reason=ip_quality.vpn`, **`cooldown_ms=0`** — server menolak exit tanpa memberi cooldown | policy retry harus mem-backoff sendiri saat cooldown 0 (sudah: `session_finish` DECLINE → backoff 1..60s doubling); reconnect instan = storm ke control plane |
 
 ---
 
