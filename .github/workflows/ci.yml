@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-test:
+    name: Build (warning-free) + test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y gcc make libssl-dev zlib1g-dev
+      - name: Build with -Werror
+        run: make clean && make CFLAGS="-std=c11 -O2 -Wall -Wextra -Wno-unused-parameter -Werror"
+      - name: Run test suite
+        run: make test
+
+  sanitizers:
+    name: ASan + UBSan test
+    runs-on: ubuntu-latest
+    env:
+      ASAN_OPTIONS: detect_leaks=1:halt_on_error=0:abort_on_error=0
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y gcc make libssl-dev zlib1g-dev
+      - name: Build with sanitizers
+        run: make clean && make CFLAGS="-std=c11 -O1 -g -Wall -Wextra -Wno-unused-parameter -fsanitize=address,undefined -fno-omit-frame-pointer"
+      - name: Run test suite under sanitizers
+        run: ./tests/run_tests && ./tests/run_tunnel_tests && ./tests/run_worker_tests
