@@ -260,6 +260,19 @@ void tls_ctx_free(tls_ctx_t *ctx) {
     }
 }
 
+/* The TCP fd underlying a session: its own socket, or — for a TLS session
+ * nested inside another one (https:// proxy) — the outermost socket of that
+ * chain. Pollers wait on this and the stall watchdog shuts it down; nobody
+ * here owns or closes it. */
+int tls_poll_fd(const tls_conn_t *c) {
+    const tls_conn_t *p = c;
+    while (p) {
+        if (p->sock >= 0) return p->sock;
+        p = p->nest ? p->nest->parent : NULL;
+    }
+    return -1;
+}
+
 /* ===== TCP connect with multi-address fallback ===== */
 
 int tcp_connect_host(const char *host, uint16_t port, int timeout_sec) {
@@ -413,6 +426,70 @@ static int tls_spki_pins_check(const tls_ctx_t *ctx, SSL *ssl, const char *host)
     return 1;
 }
 
+/* ===== TLS session setup =====
+ *
+ * SNI and hostname binding are shared by the plain-socket and the nested
+ * (https:// proxy) paths so both advertise and verify exactly the same way. */
+
+/* SNI is ALWAYS sent when a hostname exists: verify_hostname only controls
+ * validation, never whether the hostname is advertised. Skipping SNI breaks
+ * SNI-routed fronts (Cloudflare, AWS ALB). */
+static int tls_set_sni_and_verify(SSL *ssl, tls_ctx_t *ctx, const char *sni_host) {
+    if (!sni_host || !sni_host[0]) return 0;
+    SSL_set_tlsext_host_name(ssl, sni_host);
+    if (!ctx->verify_hostname) return 0;
+    X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+    X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+    struct in_addr a4;
+    struct in6_addr a6;
+    int is_ip = (inet_pton(AF_INET, sni_host, &a4) == 1 ||
+                 inet_pton(AF_INET6, sni_host, &a6) == 1);
+    int vok = is_ip ? X509_VERIFY_PARAM_set1_ip_asc(param, sni_host)
+                    : X509_VERIFY_PARAM_set1_host(param, sni_host, 0);
+    if (!vok) {
+        log_warn("TLS: cannot set expected hostname %s", sni_host);
+        return -1;
+    }
+    return 0;
+}
+
+/* Drive SSL_connect to completion over a nonblocking transport, waiting on
+ * `fd` (the socket itself, or the outermost socket for a nested session) in
+ * short slices until the deadline. Returns 1 when the handshake finished. */
+static int tls_connect_loop(SSL *ssl, int fd, uint64_t deadline) {
+    for (;;) {
+        int ret = SSL_connect(ssl);
+        if (ret == 1) return 1;
+        int err = SSL_get_error(ssl, ret);
+        short events = 0;
+        if (err == SSL_ERROR_WANT_READ) events = POLLIN;
+        else if (err == SSL_ERROR_WANT_WRITE) events = POLLOUT;
+        else if (err == SSL_ERROR_SYSCALL && errno == EINTR) continue;
+        else {
+            unsigned long e = ERR_get_error();
+            log_debug("SSL_connect failed: ssl_err=%d errno=%d verify=%ld",
+                      err, errno, SSL_get_verify_result(ssl));
+            if (e) ERR_clear_error();
+            return 0;
+        }
+        uint64_t now = time_ms();
+        if (now >= deadline) return 0;
+        int pr = wait_fd(fd, events, (int)(deadline - now));
+        if (pr > 0) continue;
+        if (pr < 0 && errno == EINTR) continue;
+        return 0;
+    }
+}
+
+/* Final checks shared by both attach paths: a finished handshake plus any
+ * matching local SPKI pin rule. */
+static int tls_attach_finalise(tls_ctx_t *ctx, tls_conn_t *conn,
+                               const char *sni_host) {
+    if (!SSL_is_init_finished(conn->ssl)) return 0;
+    if (!tls_spki_pins_check(ctx, conn->ssl, sni_host)) return 0;
+    return 1;
+}
+
 /* ===== TLS session on an existing socket ===== */
 
 tls_conn_t *tls_attach_socket(tls_ctx_t *ctx, int sock, const char *sni_host,
@@ -434,28 +511,11 @@ tls_conn_t *tls_attach_socket(tls_ctx_t *ctx, int sock, const char *sni_host,
     }
 
     SSL_set_fd(conn->ssl, sock);
-    /* SNI is ALWAYS sent when a hostname exists: verify_hostname only controls
-     * validation, never whether the hostname is advertised. Skipping SNI
-     * breaks SNI-routed fronts (Cloudflare, AWS ALB). */
-    if (sni_host && sni_host[0]) {
-        SSL_set_tlsext_host_name(conn->ssl, sni_host);
-        if (ctx->verify_hostname) {
-            X509_VERIFY_PARAM *param = SSL_get0_param(conn->ssl);
-            X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-            struct in_addr a4;
-            struct in6_addr a6;
-            int is_ip = (inet_pton(AF_INET, sni_host, &a4) == 1 ||
-                         inet_pton(AF_INET6, sni_host, &a6) == 1);
-            int vok = is_ip ? X509_VERIFY_PARAM_set1_ip_asc(param, sni_host)
-                            : X509_VERIFY_PARAM_set1_host(param, sni_host, 0);
-            if (!vok) {
-                log_warn("TLS: cannot set expected hostname %s", sni_host);
-                SSL_free(conn->ssl);
-                close(sock);
-                free(conn);
-                return NULL;
-            }
-        }
+    if (tls_set_sni_and_verify(conn->ssl, ctx, sni_host) != 0) {
+        SSL_free(conn->ssl);
+        close(sock);
+        free(conn);
+        return NULL;
     }
 
     int flags = fcntl(sock, F_GETFL, 0);
@@ -467,42 +527,534 @@ tls_conn_t *tls_attach_socket(tls_ctx_t *ctx, int sock, const char *sni_host,
     }
 
     uint64_t deadline = time_ms() + (uint64_t)timeout_sec * 1000ULL;
-    for (;;) {
-        int ret = SSL_connect(conn->ssl);
-        if (ret == 1) break;
-        int err = SSL_get_error(conn->ssl, ret);
-        short events = 0;
-        if (err == SSL_ERROR_WANT_READ) events = POLLIN;
-        else if (err == SSL_ERROR_WANT_WRITE) events = POLLOUT;
-        else if (err == SSL_ERROR_SYSCALL && errno == EINTR) continue;
-        else {
-            unsigned long e = ERR_get_error();
-            log_debug("SSL_connect failed: ssl_err=%d errno=%d verify=%ld",
-                      err, errno, SSL_get_verify_result(conn->ssl));
-            if (e) ERR_clear_error();
-            break;
-        }
-        uint64_t now = time_ms();
-        if (now >= deadline) break;
-        int pr = wait_fd(sock, events, (int)(deadline - now));
-        if (pr > 0) continue;
-        if (pr < 0 && errno == EINTR) continue;
-        break;
-    }
-
-    if (!SSL_is_init_finished(conn->ssl)) {
-        SSL_free(conn->ssl);
-        close(sock);
-        free(conn);
-        return NULL;
-    }
-    if (!tls_spki_pins_check(ctx, conn->ssl, sni_host)) {
+    int ok = tls_connect_loop(conn->ssl, sock, deadline);
+    if (ok) ok = tls_attach_finalise(ctx, conn, sni_host);
+    if (!ok) {
         SSL_free(conn->ssl);
         close(sock);
         free(conn);
         return NULL;
     }
     return conn;
+}
+
+/* ===== Nested TLS over an established TLS session (https:// proxies) =====
+ *
+ * An https:// proxy terminates TLS at the proxy, so the target's own TLS
+ * session has to ride inside the proxy's. Instead of inventing a second
+ * transport, the inner SSL gets a memory BIO pair whose callbacks feed the
+ * parent session: OpenSSL keeps doing the record layer, we only move bytes.
+ * Verification, SNI and pin rules are untouched — the inner session is an
+ * ordinary verified TLS client that happens to read its plaintext from another
+ * TLS connection. The child owns the parent session (and its context) and
+ * releases both, so callers only ever handle one tls_conn_t. */
+
+typedef struct {
+    tls_conn_t *parent;
+} nest_ctx_t;
+
+static int nest_bio_create(BIO *b) {
+    nest_ctx_t *nc = calloc(1, sizeof(*nc));
+    if (!nc) return 0;
+    BIO_set_data(b, nc);
+    BIO_set_init(b, 1);
+    return 1;
+}
+
+static int nest_bio_destroy(BIO *b) {
+    free(BIO_get_data(b));
+    BIO_set_data(b, NULL);
+    return 1;
+}
+
+static long nest_bio_ctrl(BIO *b, int cmd, long num, void *ptr) {
+    (void)b; (void)num; (void)ptr;
+    if (cmd == BIO_CTRL_FLUSH || cmd == BIO_CTRL_RESET) return 1;
+    return 0;
+}
+
+static int nest_bio_read(BIO *b, char *out, int outl) {
+    nest_ctx_t *nc = BIO_get_data(b);
+    BIO_clear_retry_flags(b);
+    if (!nc || !nc->parent || outl <= 0) return 0;
+    int r = tls_read(nc->parent, out, (size_t)outl);
+    if (r > 0) return r;
+    if (r < 0) return -1;              /* EOF / fatal */
+    /* WANT_READ: ask OpenSSL to come back once the parent socket is readable.
+     * tls_poll_fd() points the waiter at that same socket. */
+    BIO_set_retry_read(b);
+    return -1;
+}
+
+static int nest_bio_write(BIO *b, const char *in, int inl) {
+    nest_ctx_t *nc = BIO_get_data(b);
+    BIO_clear_retry_flags(b);
+    if (!nc || !nc->parent || inl <= 0) return 0;
+    /* tls_write loops until everything is out or the session fails, so a
+     * partial write never reaches us. */
+    int r = tls_write(nc->parent, in, inl);
+    if (r == inl) return r;
+    if (r < 0) return -1;
+    BIO_set_retry_write(b);
+    return -1;
+}
+
+static BIO_METHOD *g_nest_method = NULL;
+
+static void nest_bio_method_init(void) {
+    BIO_METHOD *m = BIO_meth_new(BIO_TYPE_MEM, "eapp-nested-tls");
+    if (!m) return;
+    BIO_meth_set_create(m, nest_bio_create);
+    BIO_meth_set_destroy(m, nest_bio_destroy);
+    BIO_meth_set_ctrl(m, nest_bio_ctrl);
+    BIO_meth_set_read(m, nest_bio_read);
+    BIO_meth_set_write(m, nest_bio_write);
+    g_nest_method = m;
+}
+
+static BIO_METHOD *nest_bio_method(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, nest_bio_method_init);
+    return g_nest_method;
+}
+
+tls_conn_t *tls_attach_stream(tls_ctx_t *ctx, tls_conn_t *parent,
+                              tls_ctx_t *parent_ctx, const char *sni_host,
+                              int timeout_sec) {
+    /* Whatever happens, the caller handed us the proxy leg: own it. */
+#define NEST_FAIL() do { tls_close(parent); \
+                         if (parent_ctx) tls_ctx_free(parent_ctx); \
+                         return NULL; } while (0)
+    if (!ctx || !ctx->ctx || !parent || !parent->ssl) NEST_FAIL();
+    if (timeout_sec <= 0) timeout_sec = 10;
+
+    tls_conn_t *conn = calloc(1, sizeof(tls_conn_t));
+    if (!conn) NEST_FAIL();
+    conn->sock = -1;                     /* bytes come from the parent */
+    conn->ssl = SSL_new(ctx->ctx);
+    if (!conn->ssl) { free(conn); NEST_FAIL(); }
+
+    if (tls_set_sni_and_verify(conn->ssl, ctx, sni_host) != 0) {
+        SSL_free(conn->ssl);
+        free(conn);
+        NEST_FAIL();
+    }
+
+    BIO_METHOD *m = nest_bio_method();
+    BIO *rbio = m ? BIO_new(m) : NULL;
+    BIO *wbio = rbio ? BIO_new(m) : NULL;
+    if (!rbio || !wbio) {
+        if (rbio) BIO_free(rbio);
+        if (wbio) BIO_free(wbio);
+        SSL_free(conn->ssl);
+        free(conn);
+        NEST_FAIL();
+    }
+    ((nest_ctx_t *)BIO_get_data(rbio))->parent = parent;
+    ((nest_ctx_t *)BIO_get_data(wbio))->parent = parent;
+
+    /* From here SSL owns both BIOs (SSL_free releases them). */
+    SSL_set_bio(conn->ssl, rbio, wbio);
+
+    uint64_t deadline = time_ms() + (uint64_t)timeout_sec * 1000ULL;
+    int fd = tls_poll_fd(parent);
+    int ok = tls_connect_loop(conn->ssl, fd, deadline);
+    if (ok) ok = tls_attach_finalise(ctx, conn, sni_host);
+    if (!ok) {
+        SSL_free(conn->ssl);
+        free(conn);
+        NEST_FAIL();
+    }
+
+    tls_nest_t *nest = calloc(1, sizeof(*nest));
+    if (!nest) {
+        SSL_free(conn->ssl);
+        free(conn);
+        NEST_FAIL();
+    }
+    nest->parent = parent;
+    nest->parent_ctx = parent_ctx;
+    conn->nest = nest;
+#undef NEST_FAIL
+    return conn;
+}
+
+/* ===== Async TLS attach and nonblocking I/O =====
+ * Used by the event-loop control plane. The socket-backed path drives
+ * SSL_connect/SSL_read/SSL_write directly on a nonblocking fd. The nested path
+ * (target TLS inside an https:// proxy's TLS session) uses buffered async
+ * memory BIOs: bytes OpenSSL writes are queued and flushed to the parent TLS
+ * session with nonblocking SSL_write steps, so a slow proxy never blocks the
+ * loop. Verification/SNI/SPKI checks are identical to the synchronous path. */
+
+struct tls_anest {
+    tls_conn_t *parent;
+    buf_t pending;
+    size_t off;
+    int parent_want;      /* LOOP_READ/LOOP_WRITE observed from parent SSL */
+};
+
+typedef struct {
+    tls_anest_t *anest;
+} anest_ctx_t;
+
+static int tls_ssl_read_once(tls_conn_t *c, void *buf, size_t len, int *want) {
+    if (len > (size_t)INT32_MAX) len = (size_t)INT32_MAX;
+    int ret;
+    for (;;) {
+        ret = SSL_read(c->ssl, buf, (int)len);
+        if (ret > 0) return ret;
+        int err = SSL_get_error(c->ssl, ret);
+        if (err == SSL_ERROR_SYSCALL && errno == EINTR) continue;
+        if (err == SSL_ERROR_WANT_READ) { if (want) *want = LOOP_READ; return 0; }
+        if (err == SSL_ERROR_WANT_WRITE) { if (want) *want = LOOP_WRITE; return 0; }
+        if (err == SSL_ERROR_SYSCALL &&
+            (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (want) *want = LOOP_READ;
+            return 0;
+        }
+        return -1;
+    }
+}
+
+static int tls_ssl_write_once(tls_conn_t *c, const void *data, size_t len, int *want) {
+    if (len > (size_t)INT32_MAX) len = (size_t)INT32_MAX;
+    int ret;
+    for (;;) {
+        ret = SSL_write(c->ssl, data, (int)len);
+        if (ret > 0) return ret;
+        int err = SSL_get_error(c->ssl, ret);
+        if (err == SSL_ERROR_SYSCALL && errno == EINTR) continue;
+        if (err == SSL_ERROR_WANT_READ) { if (want) *want = LOOP_READ; return 0; }
+        if (err == SSL_ERROR_WANT_WRITE) { if (want) *want = LOOP_WRITE; return 0; }
+        if (err == SSL_ERROR_SYSCALL &&
+            (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (want) *want = LOOP_WRITE;
+            return 0;
+        }
+        return -1;
+    }
+}
+
+static int anest_bio_create(BIO *b) {
+    anest_ctx_t *ac = calloc(1, sizeof(*ac));
+    if (!ac) return 0;
+    BIO_set_data(b, ac);
+    BIO_set_init(b, 1);
+    return 1;
+}
+
+static int anest_bio_read(BIO *b, char *out, int outl) {
+    anest_ctx_t *ac = BIO_get_data(b);
+    BIO_clear_retry_flags(b);
+    if (!ac || !ac->anest || !ac->anest->parent || outl <= 0) return 0;
+    int w = 0;
+    int r = tls_ssl_read_once(ac->anest->parent, out, (size_t)outl, &w);
+    if (r > 0) return r;
+    if (r < 0) return -1;
+    ac->anest->parent_want |= w;
+    BIO_set_retry_read(b);
+    return -1;
+}
+
+static int anest_bio_write(BIO *b, const char *in, int inl) {
+    anest_ctx_t *ac = BIO_get_data(b);
+    BIO_clear_retry_flags(b);
+    if (inl == 0) return 0;
+    if (!ac || !ac->anest || !in) return -1;
+    tls_anest_t *a = ac->anest;
+    size_t have = a->pending.len - a->off;
+    if (have + (size_t)inl > 256u * 1024u) {
+        BIO_set_retry_write(b);
+        return -1;
+    }
+    if (buf_append(&a->pending, in, (size_t)inl) != 0) return -1;
+    return inl;
+}
+
+static BIO_METHOD *g_anest_method = NULL;
+
+static void anest_bio_method_init(void) {
+    BIO_METHOD *m = BIO_meth_new(BIO_TYPE_MEM, "eapp-async-nested-tls");
+    if (!m) return;
+    BIO_meth_set_create(m, anest_bio_create);
+    BIO_meth_set_destroy(m, nest_bio_destroy);
+    BIO_meth_set_ctrl(m, nest_bio_ctrl);
+    BIO_meth_set_read(m, anest_bio_read);
+    BIO_meth_set_write(m, anest_bio_write);
+    g_anest_method = m;
+}
+
+static BIO_METHOD *anest_bio_method(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, anest_bio_method_init);
+    return g_anest_method;
+}
+
+static int tls_anest_flush(tls_conn_t *conn, int *want) {
+    if (!conn->anest) return 1;
+    tls_anest_t *a = conn->anest;
+    while (a->off < a->pending.len) {
+        int w = 0;
+        int n = tls_ssl_write_once(a->parent, a->pending.data + a->off,
+                                   a->pending.len - a->off, &w);
+        if (n > 0) { a->off += (size_t)n; continue; }
+        if (n < 0) return -1;
+        /* Keep any wait direction observed earlier in this same outer SSL
+         * operation (e.g. a parent read that needed the socket readable). */
+        a->parent_want |= w ? w : LOOP_WRITE;
+        if (want) *want |= a->parent_want;
+        return 0;
+    }
+    a->pending.len = 0;
+    a->off = 0;
+    if (a->pending.data) a->pending.data[0] = '\0';
+    return 1;
+}
+
+tls_conn_t *tls_attach_socket_async(tls_ctx_t *ctx, int sock, const char *sni_host) {
+    if (!ctx || !ctx->ctx || sock < 0) {
+        if (sock >= 0) close(sock);
+        return NULL;
+    }
+    tls_conn_t *conn = calloc(1, sizeof(*conn));
+    if (!conn) { close(sock); return NULL; }
+    conn->sock = sock;
+    conn->ssl = SSL_new(ctx->ctx);
+    if (!conn->ssl) { close(sock); free(conn); return NULL; }
+    SSL_set_fd(conn->ssl, sock);
+    if (tls_set_sni_and_verify(conn->ssl, ctx, sni_host) != 0) {
+        SSL_free(conn->ssl);
+        close(sock);
+        free(conn);
+        return NULL;
+    }
+    int flags = fcntl(sock, F_GETFL, 0);
+    if (flags < 0 || fcntl(sock, F_SETFL, flags | O_NONBLOCK) < 0) {
+        SSL_free(conn->ssl);
+        close(sock);
+        free(conn);
+        return NULL;
+    }
+    return conn;
+}
+
+tls_conn_t *tls_attach_stream_async(tls_ctx_t *ctx, tls_conn_t *parent,
+                                    tls_ctx_t *parent_ctx, const char *sni_host) {
+    if (!ctx || !ctx->ctx || !parent || !parent->ssl) {
+        if (parent) tls_close(parent);
+        if (parent_ctx) tls_ctx_free(parent_ctx);
+        return NULL;
+    }
+    tls_conn_t *conn = calloc(1, sizeof(*conn));
+    if (!conn) goto fail_parent;
+    conn->sock = -1;
+    conn->ssl = SSL_new(ctx->ctx);
+    if (!conn->ssl) { free(conn); goto fail_parent; }
+    if (tls_set_sni_and_verify(conn->ssl, ctx, sni_host) != 0) {
+        SSL_free(conn->ssl);
+        free(conn);
+        goto fail_parent;
+    }
+    tls_anest_t *anest = calloc(1, sizeof(*anest));
+    if (!anest) { SSL_free(conn->ssl); free(conn); goto fail_parent; }
+    anest->parent = parent;
+    BIO_METHOD *m = anest_bio_method();
+    BIO *rbio = m ? BIO_new(m) : NULL;
+    BIO *wbio = rbio ? BIO_new(m) : NULL;
+    if (!rbio || !wbio) {
+        if (rbio) BIO_free(rbio);
+        if (wbio) BIO_free(wbio);
+        free(anest);
+        SSL_free(conn->ssl);
+        free(conn);
+        goto fail_parent;
+    }
+    ((anest_ctx_t *)BIO_get_data(rbio))->anest = anest;
+    ((anest_ctx_t *)BIO_get_data(wbio))->anest = anest;
+    SSL_set_bio(conn->ssl, rbio, wbio);
+    tls_nest_t *nest = calloc(1, sizeof(*nest));
+    if (!nest) {
+        SSL_free(conn->ssl);
+        free(anest);
+        free(conn);
+        goto fail_parent;
+    }
+    nest->parent = parent;
+    nest->parent_ctx = parent_ctx;
+    conn->nest = nest;
+    conn->anest = anest;
+    return conn;
+
+fail_parent:
+    tls_close(parent);
+    if (parent_ctx) tls_ctx_free(parent_ctx);
+    return NULL;
+}
+
+static int tls_anest_wait(const tls_conn_t *conn, int fallback) {
+    if (conn->anest && conn->anest->parent_want)
+        return conn->anest->parent_want;
+    return fallback;
+}
+
+int tls_handshake_step(tls_conn_t *conn, int *wait_events) {
+    if (wait_events) *wait_events = 0;
+    if (!conn || !conn->ssl) return -1;
+    if (conn->anest) {
+        /* Each outer call records fresh transport wait needs. Pending output
+         * below re-arms parent_want if the parent socket is still blocked. */
+        conn->anest->parent_want = 0;
+        int fw = 0;
+        int fr = tls_anest_flush(conn, &fw);
+        if (fr < 0) return -1;
+        if (fr == 0) {
+            if (wait_events) *wait_events = tls_anest_wait(conn, LOOP_WRITE);
+            return 0;
+        }
+    }
+    int ret;
+    for (;;) {
+        ret = SSL_connect(conn->ssl);
+        if (ret == 1) break;
+        int err = SSL_get_error(conn->ssl, ret);
+        if (err == SSL_ERROR_SYSCALL && errno == EINTR) continue;
+        break;
+    }
+    if (ret == 1) {
+        if (conn->anest) {
+            int fw = 0;
+            int fr = tls_anest_flush(conn, &fw);
+            if (fr < 0) return -1;
+            if (fr == 0) {
+                if (wait_events) *wait_events = tls_anest_wait(conn, LOOP_WRITE);
+                return 0;
+            }
+        }
+        return 1;
+    }
+    int err = SSL_get_error(conn->ssl, ret);
+    int w = 0;
+    if (err == SSL_ERROR_WANT_READ) w = LOOP_READ;
+    else if (err == SSL_ERROR_WANT_WRITE) w = LOOP_WRITE;
+    else {
+        log_debug("tls_handshake_step failed: ssl_err=%d errno=%d verify=%ld",
+                  err, errno, SSL_get_verify_result(conn->ssl));
+        ERR_clear_error();
+        return -1;
+    }
+    if (conn->anest) {
+        int fw = 0;
+        int fr = tls_anest_flush(conn, &fw);
+        if (fr < 0) return -1;
+        int ww;
+        if (fr == 0)
+            ww = tls_anest_wait(conn, LOOP_WRITE);
+        else
+            ww = tls_anest_wait(conn, w ? w : LOOP_READ);
+        if (wait_events) *wait_events = ww;
+    } else {
+        if (wait_events) *wait_events = w;
+    }
+    return 0;
+}
+
+int tls_conn_verify(tls_ctx_t *ctx, tls_conn_t *conn, const char *sni_host) {
+    if (!ctx || !conn || !conn->ssl || !SSL_is_init_finished(conn->ssl))
+        return 0;
+    return tls_spki_pins_check(ctx, conn->ssl, sni_host) ? 1 : 0;
+}
+
+int tls_flush_events(tls_conn_t *conn, int *wait_events) {
+    if (wait_events) *wait_events = 0;
+    if (!conn || !conn->ssl) return -1;
+    if (!conn->anest) return 1;
+    conn->anest->parent_want = 0;
+    int fw = 0;
+    int fr = tls_anest_flush(conn, &fw);
+    if (fr < 0) return -1;
+    if (fr == 0 && wait_events)
+        *wait_events = tls_anest_wait(conn, LOOP_WRITE);
+    return fr;
+}
+
+int tls_read_events(tls_conn_t *conn, void *buf, size_t len, int *wait_events) {
+    if (wait_events) *wait_events = 0;
+    if (!conn || !conn->ssl || !buf) return -1;
+    if (len == 0) return 0;
+    if (len > (size_t)INT32_MAX) len = (size_t)INT32_MAX;
+    if (conn->anest) {
+        conn->anest->parent_want = 0;
+        int fw = 0;
+        int fr = tls_anest_flush(conn, &fw);
+        if (fr < 0) return -1;
+        if (fr == 0) {
+            if (wait_events) *wait_events = tls_anest_wait(conn, LOOP_WRITE);
+            return 0;
+        }
+    }
+    int want = 0;
+    int r = tls_ssl_read_once(conn, buf, len, &want);
+    if (r > 0) {
+        if (conn->anest) {
+            int fw = 0;
+            if (tls_anest_flush(conn, &fw) < 0) return -1;
+            if (fw && wait_events) *wait_events = fw;
+        }
+        return r;
+    }
+    if (r < 0) return -1;
+    if (conn->anest) {
+        int fw = 0;
+        int fr = tls_anest_flush(conn, &fw);
+        if (fr < 0) return -1;
+        int ww;
+        if (fr == 0)
+            ww = tls_anest_wait(conn, LOOP_WRITE);
+        else
+            ww = tls_anest_wait(conn, want ? want : LOOP_READ);
+        if (wait_events) *wait_events = ww;
+    } else {
+        if (wait_events) *wait_events = want ? want : LOOP_READ;
+    }
+    return 0;
+}
+
+int tls_write_events(tls_conn_t *conn, const void *data, size_t len, int *wait_events) {
+    if (wait_events) *wait_events = 0;
+    if (!conn || !conn->ssl || (!data && len)) return -1;
+    if (len == 0) return 0;
+    if (conn->anest) {
+        conn->anest->parent_want = 0;
+        int fw = 0;
+        int fr = tls_anest_flush(conn, &fw);
+        if (fr < 0) return -1;
+        if (fr == 0) {
+            if (wait_events) *wait_events = tls_anest_wait(conn, LOOP_WRITE);
+            return 0;
+        }
+    }
+    int want = 0;
+    int n = tls_ssl_write_once(conn, data, len, &want);
+    if (n < 0) return -1;
+    if (conn->anest) {
+        int fw = 0;
+        int fr = tls_anest_flush(conn, &fw);
+        if (fr < 0) return -1;
+        if (fr == 0) {
+            if (wait_events) *wait_events = tls_anest_wait(conn, LOOP_WRITE);
+            return n;
+        }
+    }
+    if (n == 0) {
+        if (wait_events) {
+            if (conn->anest)
+                *wait_events = tls_anest_wait(conn, want ? want : LOOP_WRITE);
+            else
+                *wait_events = want ? want : LOOP_WRITE;
+        }
+    }
+    return n;
 }
 
 tls_conn_t *tls_connect_sni(tls_ctx_t *ctx, const char *connect_host, const char *sni_host,
@@ -532,7 +1084,7 @@ int tls_write(tls_conn_t *conn, const void *data, size_t len) {
         if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
             short ev = (err == SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT;
             if (SSL_pending(conn->ssl) > 0 && ev == POLLIN) continue;
-            int pr = wait_fd(conn->sock, ev, 5000);
+            int pr = wait_fd(tls_poll_fd(conn), ev, 5000);
             if (pr > 0) continue;
             if (pr < 0 && errno == EINTR) continue;
             return -1;
@@ -541,6 +1093,23 @@ int tls_write(tls_conn_t *conn, const void *data, size_t len) {
         return -1;
     }
     return (int)written;
+}
+
+/* Non-blocking single pass for multiplexed data planes: never waits on the
+ * socket, so a slow peer cannot stall the tunnel loop that shares it. */
+int tls_try_write(tls_conn_t *conn, const void *data, size_t len) {
+    if (!conn || !conn->ssl || (!data && len)) return -1;
+    if (len == 0) return 0;
+    if (len > (size_t)INT32_MAX) len = (size_t)INT32_MAX;
+    for (int spin = 0; spin < 4; spin++) {
+        int ret = SSL_write(conn->ssl, (const char *)data, (int)len);
+        if (ret > 0) return ret;
+        int err = SSL_get_error(conn->ssl, ret);
+        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) return 0;
+        if (err == SSL_ERROR_SYSCALL && errno == EINTR) continue;
+        return -1;
+    }
+    return 0;
 }
 
 int tls_read(tls_conn_t *conn, void *buf, size_t len) {
@@ -593,7 +1162,7 @@ int tls_read_until(tls_conn_t *conn, buf_t *buf, const char *marker, size_t max_
         }
         pending_spins = 0;
         if (now >= deadline) return -1;
-        int pr = wait_fd(conn->sock, POLLIN, (int)(deadline - now));
+        int pr = wait_fd(tls_poll_fd(conn), POLLIN, (int)(deadline - now));
         if (pr == 0) return -1;
         if (pr < 0) {
             if (errno == EINTR) continue;
@@ -604,14 +1173,26 @@ int tls_read_until(tls_conn_t *conn, buf_t *buf, const char *marker, size_t max_
 
 void tls_close(tls_conn_t *conn) {
     if (!conn) return;
+    tls_nest_t *nest = conn->nest;
+    conn->nest = NULL;
     if (conn->ssl) {
         SSL_shutdown(conn->ssl);
         SSL_free(conn->ssl);
+    }
+    if (conn->anest) {
+        buf_free(&conn->anest->pending);
+        free(conn->anest);
+        conn->anest = NULL;
     }
     if (conn->sock >= 0) close(conn->sock);
     conn->sock = -1;
     buf_free(&conn->ws_pending);
     free(conn);
+    if (nest) {
+        tls_close(nest->parent);
+        if (nest->parent_ctx) tls_ctx_free(nest->parent_ctx);
+        free(nest);
+    }
 }
 
 /* ===== HTTP/1.1 client ===== */
@@ -872,7 +1453,7 @@ static int http_request_impl(tls_conn_t *conn, const char *method, const char *p
         }
         pending_spins = 0;
         if (now >= deadline) { timed_out = 1; break; }
-        int pr = wait_fd(conn->sock, POLLIN, (int)(deadline - now));
+        int pr = wait_fd(tls_poll_fd(conn), POLLIN, (int)(deadline - now));
         if (pr == 0) { timed_out = 1; break; }
         if (pr < 0) {
             if (errno == EINTR) continue;

@@ -92,12 +92,41 @@ void eapp_state_migrate_legacy(int nodes_overridden, int proxy_overridden);
 
 /* ===== Types ===== */
 
-typedef enum { PROXY_HTTP = 0, PROXY_SOCKS5 = 1 } proxy_type_t;
+/* Proxy transports. The wire dialect is whatever the endpoint actually speaks
+ * — never a guess from provider metadata — so every listed scheme has a real
+ * implementation here: HTTP CONNECT, TLS-to-proxy (https://), SOCKS4, SOCKS4a,
+ * SOCKS5 and SOCKS5h, each with optional credentials.
+ *
+ * SOCKS4/4A and SOCKS5/5H differ only in where the target name is resolved.
+ * The non-`a`/`h` forms must be handed an already-resolved IPv4/IPv6 literal
+ * (the proxy never sees a name); the `a`/`h` forms are handed the domain and
+ * resolve it themselves (SOCKS4a marks this with DSTIP 0.0.0.x, SOCKS5 with
+ * ATYP 0x03). Callers pick the form with proxy_type_needs_local_ip(). */
+typedef enum {
+    PROXY_HTTP = 0,     /* http://    plaintext HTTP CONNECT              */
+    PROXY_SOCKS5 = 1,   /* socks5://   SOCKS5, target passed as IP literal */
+    PROXY_SOCKS4 = 2,   /* socks4://   SOCKS4, target passed as IP literal */
+    PROXY_HTTPS = 3,    /* https://    TLS to the proxy, then CONNECT      */
+    PROXY_SOCKS4A = 4,  /* socks4a://  SOCKS4, proxy resolves the domain   */
+    PROXY_SOCKS5H = 5   /* socks5h://  SOCKS5, proxy resolves the domain   */
+} proxy_type_t;
+
+/* Dialect name for logs and pool lines ("http", "socks5h", ...). */
+const char *proxy_type_name(proxy_type_t type);
+/* Nonzero when the dialect requires an already-resolved IP literal rather than
+ * a domain name (HTTP/HTTPS/SOCKS4/SOCKS5). */
+int proxy_type_needs_local_ip(proxy_type_t type);
+/* True for the SOCKS family (4, 4a, 5, 5h). */
+int proxy_type_is_socks(proxy_type_t type);
 
 typedef struct {
     proxy_type_t type;
     char host[EAPP_MAX_HOSTNAME];
     uint16_t port;
+    /* Optional proxy credentials (empty = anonymous). Bounded and control-char
+     * free by construction; never logged. */
+    char user[128];
+    char pass[128];
     double latency;          /* seconds, from validation */
     time_t last_check;
     int alive;               /* passed control+data-plane probe */
@@ -105,6 +134,17 @@ typedef struct {
     int success;             /* times EarnApp's gate accepted this exit */
     int geo_ok;              /* country verified against allow-list/blocklist */
 } proxy_t;
+
+/* How to reach a target: one proxy endpoint plus optional credentials, or a
+ * direct connection when host is NULL/empty. user/pass are borrowed pointers
+ * that must stay valid for the duration of the call. */
+typedef struct {
+    proxy_type_t type;
+    const char *host;
+    uint16_t port;
+    const char *user;
+    const char *pass;
+} proxy_route_t;
 
 typedef struct {
     proxy_t *proxies;
@@ -118,15 +158,36 @@ typedef struct {
     size_t capacity;
 } buf_t;
 
-typedef struct {
+typedef struct tls_conn tls_conn_t;
+typedef struct tls_ctx tls_ctx_t;
+typedef struct tls_nest tls_nest_t;
+typedef struct tls_anest tls_anest_t;
+
+/* A TLS session riding on another TLS session (the https:// proxy case): the
+ * inner SSL uses a memory BIO pair whose read/write callbacks feed the parent
+ * connection, so target bytes travel inside the proxy's TLS records. The child
+ * owns the parent and closes it. */
+struct tls_nest {
+    tls_conn_t *parent;     /* owned: closed when this conn closes */
+    tls_ctx_t *parent_ctx;  /* owned: freed with the parent (may be NULL) */
+};
+
+struct tls_conn {
     SSL *ssl;
-    int sock;
+    int sock;                /* TCP fd this SSL reads/writes; -1 when nested */
+    tls_nest_t *nest;        /* non-NULL when TLS rides on another tls_conn */
+    tls_anest_t *anest;      /* non-NULL for async nested TLS (buffered writes) */
     buf_t ws_pending;        /* leftover bytes after WS handshake */
-} tls_conn_t;
+};
+
+/* The TCP fd underlying a connection: its own socket, or the outermost one for
+ * a TLS-over-proxy session. Pollers and the stall watchdog use this to wait on
+ * / break the connection; it is never owned or closed by the caller. */
+int tls_poll_fd(const tls_conn_t *c);
 
 typedef struct tls_pin_store tls_pin_store_t; /* rules parsed from EAPP_TLS_SPKI_PINS */
 
-typedef struct {
+struct tls_ctx {
     SSL_CTX *ctx;
     int verify_hostname;
     int pin_certs;           /* Nonzero enables local per-host SPKI pin rules
@@ -146,7 +207,7 @@ typedef struct {
                               * it arrives unsigned over the same CA channel and
                               * its current pins match no live chain. */
     tls_pin_store_t *pins;
-} tls_ctx_t;
+};
 
 typedef struct {
     int status_code;
@@ -165,6 +226,52 @@ void log_msg(log_level_t level, const char *fmt, ...);
 
 uint64_t time_ms(void);
 void sleep_ms(long ms);
+
+/* ===== Event loop (single-threaded epoll) =====
+ * One epoll loop multiplexes every control-plane session, stream/data-plane
+ * fd, timer and deferred callback. Callbacks run on the loop thread only,
+ * except loop_defer()/loop_timer_*()/loop_quit(), which are thread-safe and
+ * wake the loop through an internal pipe (loop_quit is async-signal-safe).
+ * Level-triggered epoll: a ready fd is reported until the callback drains it
+ * or removes/disarms the registration. */
+typedef struct eapp_loop eapp_loop_t;
+typedef void (*loop_io_cb)(int fd, int events, void *arg);
+typedef void (*loop_cb)(void *arg);
+
+#define LOOP_READ  0x1
+#define LOOP_WRITE 0x2
+#define LOOP_ERR   0x4
+
+eapp_loop_t *loop_create(void);
+void loop_destroy(eapp_loop_t *loop);
+/* Run until loop_quit() (returns 0) or a fatal epoll failure (returns -1). */
+int  loop_run(eapp_loop_t *loop);
+void loop_quit(eapp_loop_t *loop);         /* thread-safe, async-signal-safe */
+int  loop_quitting(const eapp_loop_t *loop);
+uint64_t loop_now_ms(void);
+
+/* fd registration (call on the loop thread) */
+int  loop_add_fd(eapp_loop_t *loop, int fd, int events, loop_io_cb cb, void *arg);
+int  loop_mod_fd(eapp_loop_t *loop, int fd, int events);
+int  loop_del_fd(eapp_loop_t *loop, int fd);
+
+/* Thread-safe deferred callback queue: cb runs FIFO on the loop thread. */
+int  loop_defer(eapp_loop_t *loop, loop_cb cb, void *arg);
+
+/* Bounded background work pool (fixed thread count, started lazily): fn runs
+ * on a pool thread, then done(arg) is invoked on the loop thread via the
+ * deferred queue. Use only for unavoidable blocking work (getaddrinfo,
+ * registration HTTP, blocking control-plane fetch) — never for normal session
+ * I/O. The caller keeps arg alive until done runs. */
+typedef void (*loop_work_fn)(void *arg);
+int  loop_submit(eapp_loop_t *loop, loop_work_fn fn, loop_cb done, void *arg);
+
+/* Timers: non-zero id identifies the timer within the loop. One-shot timers
+ * release themselves after firing; repeating timers reschedule every period
+ * starting after each callback returns. */
+uint64_t loop_timer_once(eapp_loop_t *loop, uint64_t delay_ms, loop_cb cb, void *arg);
+uint64_t loop_timer_every(eapp_loop_t *loop, uint64_t period_ms, loop_cb cb, void *arg);
+void loop_timer_cancel(eapp_loop_t *loop, uint64_t id);
 
 /* ===== Buffer ===== */
 int  buf_init(buf_t *b, size_t cap);
@@ -232,11 +339,48 @@ int tcp_connect_host(const char *host, uint16_t port, int timeout_sec);
  * when the context was created with pin_certs=1. Returns NULL on failure. */
 tls_conn_t *tls_attach_socket(tls_ctx_t *ctx, int sock, const char *sni_host,
                               int timeout_sec);
+/* Nested TLS: wrap an already-established TLS session (`parent`, e.g. the
+ * CONNECT tunnel of an https:// proxy) in a second TLS connection to the real
+ * target. SNI, CA verification and local SPKI pin rules behave exactly as in
+ * tls_attach_socket — nothing is weakened by the extra hop. The child owns
+ * `parent` (and `parent_ctx` when non-NULL) and releases both on success and
+ * on failure alike, so a caller never has to track the proxy leg. */
+tls_conn_t *tls_attach_stream(tls_ctx_t *ctx, tls_conn_t *parent,
+                              tls_ctx_t *parent_ctx, const char *sni_host,
+                              int timeout_sec);
 tls_conn_t *tls_connect(tls_ctx_t *ctx, const char *host, uint16_t port, int timeout_sec);
 tls_conn_t *tls_connect_sni(tls_ctx_t *ctx, const char *connect_host, const char *sni_host,
                             uint16_t port, int timeout_sec);
 int tls_write(tls_conn_t *c, const void *data, size_t len);
+/* Non-blocking single-pass write for multiplexed data planes: >0 bytes
+ * written, 0 when the session cannot accept more right now (retry once the
+ * fd is writable/readable), -1 on a fatal error. Never blocks. */
+int tls_try_write(tls_conn_t *c, const void *data, size_t len);
 int tls_read(tls_conn_t *c, void *buf, size_t len);
+
+/* ---- Asynchronous TLS attach (event-loop driven) ----
+ * tls_attach_socket_async/tls_attach_stream_async configure SNI + CA
+ * verification and return a connection whose handshake has not run yet.
+ * Drive it with tls_handshake_step(); on return 1 call tls_conn_verify() to
+ * enforce local SPKI pin rules. Socket-backed connections close the socket on
+ * setup failure; nested connections own parent/parent_ctx exactly like
+ * tls_attach_stream(). */
+tls_conn_t *tls_attach_socket_async(tls_ctx_t *ctx, int sock, const char *sni_host);
+tls_conn_t *tls_attach_stream_async(tls_ctx_t *ctx, tls_conn_t *parent,
+                                    tls_ctx_t *parent_ctx, const char *sni_host);
+/* Returns 1 handshake complete, 0 in progress (*wait_events holds LOOP_READ /
+ * LOOP_WRITE for the underlying socket), -1 fatal. */
+int tls_handshake_step(tls_conn_t *conn, int *wait_events);
+/* 1 when handshake is complete and local SPKI pin rules accept the chain. */
+int tls_conn_verify(tls_ctx_t *ctx, tls_conn_t *conn, const char *sni_host);
+/* Nonblocking I/O that reports wait direction (LOOP_READ/LOOP_WRITE):
+ * tls_read_events: >0 bytes read, 0 blocked (*wait_events), -1 EOF/fatal.
+ * tls_write_events: >0 bytes accepted, 0 blocked (*wait_events), -1 fatal.
+ * tls_flush_events: 1 all buffered nested output flushed, 0 blocked
+ * (*wait_events), -1 fatal. */
+int tls_read_events(tls_conn_t *conn, void *buf, size_t len, int *wait_events);
+int tls_write_events(tls_conn_t *conn, const void *data, size_t len, int *wait_events);
+int tls_flush_events(tls_conn_t *conn, int *wait_events);
 /* Read until marker is found; stores raw bytes (including marker) in buf and
  * returns offset just past marker, or -1 on error/timeout/limit. */
 int tls_read_until(tls_conn_t *c, buf_t *buf, const char *marker, size_t max_len);
@@ -282,6 +426,33 @@ int ws_recv_frame(tls_conn_t *c, int *opcode, buf_t *payload, int timeout_sec);
  * a valid Sec-WebSocket-Accept, 0 otherwise. */
 int ws_handshake(tls_conn_t *c, const char *host, const char *path,
                  const char *origin, const char *subprotocol);
+
+/* ---- Async WebSocket framing / upgrade helpers ----
+ * The incremental parser accepts decrypted bytes in any chunking, validates
+ * frame headers exactly like ws_recv_frame, reassembles fragmented messages
+ * and surfaces control frames (0x9 ping, 0xA pong, 0x8 close) as frames so the
+ * caller can queue a pong or close without blocking. */
+typedef struct ws_parser ws_parser_t;
+ws_parser_t *ws_parser_new(void);
+void ws_parser_free(ws_parser_t *p);
+int  ws_parser_feed(ws_parser_t *p, const void *data, size_t len);
+/* 1 message ready (ownership of payload moved to *payload), 0 need more,
+ * -1 protocol error. */
+int  ws_parser_next(ws_parser_t *p, int *opcode, buf_t *payload);
+/* Append one masked client frame (header + mask + masked payload). Returns 0
+ * on success, -1 invalid arguments / OOM. */
+int  ws_encode_frame(int opcode, const void *data, size_t len, buf_t *out);
+/* Build a client upgrade request and the base64 accept value the server must
+ * return. Returns 0 on success, -1 on failure. */
+int  ws_build_upgrade(const char *host, const char *path, const char *origin,
+                      const char *subprotocol, buf_t *req,
+                      char expected_accept[32]);
+/* Validate a complete upgrade response (headers ending CRLFCRLF, or more
+ * bytes). Returns 1 on 101 + matching accept and writes the offset just past
+ * the header terminator to *header_end; 0 otherwise. */
+int  ws_validate_upgrade_response(const char *resp, size_t len,
+                                  const char *expected_accept,
+                                  size_t *header_end);
 
 /* ===== JSON (manual recursive parser) ===== */
 typedef enum { JSON_NULL = 0, JSON_BOOL = 1, JSON_NUM = 2, JSON_STR = 3,
@@ -330,9 +501,137 @@ char *json_stringify(json_value_t *v);
 /* Append s as a quoted, escaped JSON string to buf. */
 int json_append_string(buf_t *buf, const char *s);
 
-/* ===== Proxy transport ===== */
+/* ===== Byte-stream transport =====
+ * One uniform read/write surface over the two things the data plane has to
+ * relay: a plain TCP socket (direct, or after a SOCKS/HTTP CONNECT handshake)
+ * and a TLS session (the CONNECT tunnel of an https:// proxy, where target
+ * bytes ride inside the proxy's TLS records). A stream is single-threaded and
+ * owned by whoever created it. */
+typedef struct eapp_stream eapp_stream_t;
+
+typedef struct {
+    /* >0 bytes read, 0 when nothing is available yet (caller retries),
+     * -1 on EOF/fatal error. */
+    ssize_t (*recv)(eapp_stream_t *s, void *buf, size_t len);
+    /* >0 bytes written, -1 on error. */
+    ssize_t (*send)(eapp_stream_t *s, const void *buf, size_t len);
+    void (*destroy)(eapp_stream_t *s);
+    /* Optional: buffered decrypted bytes already available without reading
+     * the underlying fd (TLS sessions). NULL when not applicable. */
+    size_t (*pending)(eapp_stream_t *s);
+} eapp_stream_ops_t;
+
+struct eapp_stream {
+    const eapp_stream_ops_t *ops;
+    void *impl;               /* int* fd holder, or tls_conn_t* */
+    int fd;                   /* fd to poll for readiness, or -1 */
+};
+
+/* Wrap a TCP socket; takes ownership of fd (closes it in destroy). */
+eapp_stream_t *eapp_stream_fd(int fd);
+/* Wrap an established TLS session as a raw byte stream; borrows `conn` (the
+ * caller keeps owning it) and reports its outermost fd for polling. */
+eapp_stream_t *eapp_stream_tls(tls_conn_t *conn);
+/* Same, but the stream owns the session: destroy() closes `conn` and frees
+ * `ctx` (NULL ctx is allowed). Used for the https:// proxy tunnels that
+ * proxy_stream_dial() builds. */
+eapp_stream_t *eapp_stream_tls_own(tls_conn_t *conn, tls_ctx_t *ctx);
+void eapp_stream_destroy(eapp_stream_t *s);
+ssize_t eapp_stream_recv(eapp_stream_t *s, void *buf, size_t len);
+ssize_t eapp_stream_send(eapp_stream_t *s, const void *buf, size_t len);
+int eapp_stream_fd_of(const eapp_stream_t *s);
+/* Nonzero when the stream already holds buffered decoded bytes (a TLS record
+ * read ahead) so a poller should drain it even without a new fd event. */
+int eapp_stream_has_pending(const eapp_stream_t *s);
+/* Shutdown-aware readiness wait on the stream's fd (250 ms poll slices).
+ * 1 ready, 0 timeout, -1 error/shutdown; streams without a pollable fd always
+ * report 0. */
+int eapp_stream_wait(eapp_stream_t *s, short events, int timeout_ms);
+
+/* ===== Proxy transport =====
+ * Every handshake runs on a temporarily non-blocking socket with one absolute
+ * deadline for the whole exchange, polling in short slices so a stalled or
+ * dribbling proxy cannot wedge a worker and daemon shutdown aborts it. */
+
+/* One handshake over an already-connected proxy socket. `host` must already be
+ * in the form the dialect expects: an IP literal for HTTP/HTTPS/SOCKS4/SOCKS5
+ * (local resolution) or a domain for SOCKS4A/SOCKS5H (remote resolution) — see
+ * proxy_type_needs_local_ip(). user/pass may be NULL/empty (anonymous).
+ * Returns 1 when the proxy accepted the CONNECT, 0 otherwise. */
+int proxy_handshake(int sock, proxy_type_t type, const char *host,
+                    uint16_t port, const char *user, const char *pass,
+                    int timeout_sec);
+/* Single-dialect entry points (tests and embedded callers). */
 int socks5_handshake(int sock, const char *host, uint16_t port, int timeout_sec);
 int http_connect_handshake(int sock, const char *host, uint16_t port, int timeout_sec);
+
+/* Parse "scheme://[user:pass@]host:port" into its parts; credentials are
+ * percent-decoded and validated (no control characters, no path separators).
+ * Schemes: http, https, socks4, socks4a, socks5, socks5h — plus a bare
+ * "host:port" (defaults to HTTP). Returns 0 on success, -1 when the line is
+ * malformed, uses an unsupported scheme, or carries unusable credentials. */
+int proxy_parse_url(const char *line, proxy_type_t *type, char *host,
+                    size_t hostsz, uint16_t *port, char *user, size_t usersz,
+                    char *pass, size_t passsz);
+/* Percent-encode credentials for a pool line (unreserved A-Za-z0-9-._~ stay
+ * raw). Returns out, or NULL when outsz is too small. */
+char *proxy_urlencode_creds(const char *s, char *out, size_t outsz);
+
+/* Connect (direct, or through `route`) and return a verified TLS connection to
+ * connect_host:sni_host:port. https:// routes nest the target TLS inside the
+ * proxy's TLS session; every other route handshakes on the plain socket first.
+ * Returns NULL on failure. */
+tls_conn_t *proxy_tls_dial(tls_ctx_t *ctx, const proxy_route_t *route,
+                           const char *connect_host, const char *sni_host,
+                           uint16_t port, int timeout_sec);
+/* Same destination, but returns the raw byte stream for the data plane: an
+ * fd-backed stream for direct/SOCKS/HTTP routes, a TLS-backed stream for
+ * https:// routes. NULL on failure, with errmsg (when given) filled. */
+eapp_stream_t *proxy_stream_dial(const proxy_route_t *route, const char *host,
+                                 uint16_t port, int timeout_sec,
+                                 char *errmsg, size_t errsz);
+
+/* ===== Async control-plane dialer (event-loop driven) =====
+ * Performs the whole connect sequence without blocking the loop:
+ *   DNS (bounded work pool) -> nonblocking TCP connect -> proxy handshake
+ *   (http/https/socks4/4a/5/5h) -> TLS handshake (CA + SNI, nested for
+ *   https:// proxies) -> WebSocket upgrade.
+ * Every verification check of the synchronous path (CA/hostname/SPKI pins,
+ * proxy auth, WS accept) runs identically. The completion callback runs on
+ * the loop thread. */
+typedef enum {
+    DIAL_OK = 0,
+    DIAL_ERR_DNS,
+    DIAL_ERR_CONNECT,
+    DIAL_ERR_PROXY,
+    DIAL_ERR_TLS,
+    DIAL_ERR_WS,
+    DIAL_ERR_TIMEOUT,
+    DIAL_ERR_SHUTDOWN,
+    DIAL_ERR_CANCELLED
+} dial_result_t;
+
+typedef void (*dial_done_cb)(void *arg, tls_conn_t *conn, dial_result_t result);
+typedef struct eapp_dial eapp_dial_t;
+
+/* `proxy` NULL/route->host empty => direct connection. `host` is both the
+ * connect target and the TLS SNI/verify hostname; port is the target port.
+ * `ctx` is used during the dial and must stay alive until the callback runs
+ * or dial_cancel() returns; on success the callback owns `conn` (its
+ * ws_pending holds bytes received after the upgrade headers) and the caller
+ * keeps `ctx` for the live session. `proxy_ip_out` receives the resolved proxy
+ * address when a proxy was used and resolution succeeded. */
+eapp_dial_t *dial_control_start(eapp_loop_t *loop, tls_ctx_t *ctx,
+                                const proxy_route_t *proxy,
+                                const char *host, uint16_t port,
+                                const char *origin, const char *subprotocol,
+                                int timeout_sec,
+                                char *proxy_ip_out, size_t proxy_ip_sz,
+                                dial_done_cb cb, void *arg);
+/* Abort an in-flight dial. After this returns the callback will not run and
+ * no loop registration remains; the dial cleans itself up (possibly after an
+ * in-flight DNS lookup finishes on a work-pool thread). */
+void dial_cancel(eapp_dial_t *d);
 
 /* ===== Country policy ===== */
 /* Normalise/validate ISO 3166-1 alpha-2 code into out[3]; 0 ok, -1 invalid. */
@@ -345,14 +644,38 @@ int  proxy_country_blocked(const char *cc);    /* EarnApp suspended/restricted r
 /* ===== Proxy pool ===== */
 /* Plain hostname or IPv4 literal with no scheme/credentials/control chars. */
 int  proxy_host_valid(const char *host);
+/* Add one endpoint. user/pass may be NULL/empty (anonymous); over-long values
+ * are truncated to the field size and control characters are rejected. The
+ * dialect is stored verbatim (no coercion): a SOCKS4 entry stays SOCKS4. */
 int  proxy_pool_add(proxy_pool_t *pool, proxy_type_t type, const char *host, uint16_t port);
+int  proxy_pool_add_ex(proxy_pool_t *pool, proxy_type_t type, const char *host,
+                       uint16_t port, const char *user, const char *pass);
+/* Parse a provider JSON array (items with ip/port or proxy URL, dialect
+ * labels, credentials and location fields) into the pool. Provider metadata
+ * (is_datacenter, tls_intercepted, hosting, transparency, status, ...) never
+ * rejects a candidate; only malformed endpoints and country-blocked exits are
+ * skipped. Returns the number of candidates added. */
+int  proxy_pool_add_api_items(proxy_pool_t *pool, json_value_t *arr);
 int  proxy_pool_load(const char *path, proxy_pool_t *pool);
 int  proxy_pool_save(const char *path, const proxy_pool_t *pool);
+/* Merge alive entries from `cand` into `dest`: duplicates that are dead and
+ * not banned are revived with the candidate's dialect/credentials, new
+ * endpoints are appended. `max_merge` caps additions/revivals (0 = unlimited).
+ * When `save_path` is non-NULL and at least one entry merged, persist the
+ * resulting alive non-banned pool there. Returns the number merged. Caller
+ * must synchronize concurrent pool access. */
+int  proxy_pool_merge_alive(proxy_pool_t *dest, const proxy_pool_t *cand,
+                            size_t max_merge, const char *save_path);
 void proxy_pool_free(proxy_pool_t *pool);
 void proxy_pool_ban(proxy_pool_t *pool, const char *host, uint16_t port);
 int  proxy_pool_is_banned(const char *host, uint16_t port);
 int  proxy_pool_fetch_sources(proxy_pool_t *pool);
+/* Deadline-bounded raw/API source fetches (absolute CLOCK_MONOTONIC ms;
+ * 0 = no deadline). Workers stop starting new source URLs at the deadline;
+ * an in-flight HTTP request still finishes within its own socket timeout. */
+int  proxy_pool_fetch_sources_deadline(proxy_pool_t *pool, uint64_t deadline_ms);
 int  proxy_pool_fetch_api_sources(proxy_pool_t *pool);
+int  proxy_pool_fetch_api_sources_deadline(proxy_pool_t *pool, uint64_t deadline_ms);
 /* Liveness-probe every (or the first `sample`) proxy. deadline_ms is an
  * absolute CLOCK_MONOTONIC ms mark after which probing stops (0 = none); any
  * proxy never actually probed (deadline, shutdown, or beyond sample) is marked
@@ -360,6 +683,10 @@ int  proxy_pool_fetch_api_sources(proxy_pool_t *pool);
 int  proxy_pool_test_all(proxy_pool_t *pool, int workers, int timeout_sec,
                          int sample, uint64_t deadline_ms);
 int  proxy_pool_filter_countries(proxy_pool_t *pool);
+/* Same geo filter with an absolute CLOCK_MONOTONIC deadline (0 = none). When a
+ * bounded pass times out, any alive proxy not positively verified is marked
+ * dead so unverified exits are never returned as usable. */
+int  proxy_pool_filter_countries_deadline(proxy_pool_t *pool, uint64_t deadline_ms);
 int  proxy_pool_rank_and_save(proxy_pool_t *pool, int keep_max);
 /* Bootstrap the pool from providers when proxies.txt is empty/missing: fetch
  * API sources (including country-scoped JSON lists when an allow-list is set)
@@ -431,9 +758,8 @@ char *config_decode_cloud(const char *b64);
 int config_fetch_cloud(char **json_out, size_t *len_out);
 
 /* ===== Registration / control plane ===== */
-int register_node_attempts(const char *uuid, proxy_type_t ptype, const char *phost,
-                           uint16_t pport, char *url_out, size_t url_len,
-                           int max_attempts);
+int register_node_attempts(const char *uuid, const proxy_route_t *route,
+                           char *url_out, size_t url_len, int max_attempts);
 int registration_daemon(int count, int max_workers);
 /* nodes.txt is the linked-node registry: only nodes confirmed linked via
  * /is_linked may live there. Promote one confirmed-linked uuid (add to the
@@ -455,7 +781,7 @@ int registration_wait_linked(char **uuids, int n, int goal);
  * NULL restores the real /is_linked client. Pacing, retries, promotion and
  * file updates all stay real. */
 void registration_set_link_test_hook(int (*fn)(const char *uuid));
-int register_node(const char *uuid, proxy_type_t ptype, const char *phost, uint16_t pport,
+int register_node(const char *uuid, const proxy_route_t *route,
                   char *url_out, size_t url_len);
 char *generate_uuid(void);
 int file_read_all(const char *path, char **out, size_t *len);
@@ -463,8 +789,8 @@ int file_write_all(const char *path, const char *data, size_t len);
 int file_append_line(const char *path, const char *line);
 int mkdir_p(const char *path, mode_t mode);
 int is_ip_blocked(const char *uuid, const char *ver, const char *arch,
-                  proxy_type_t ptype, const char *phost, uint16_t pport);
-int get_bw_stats(const char *uuid, proxy_type_t ptype, const char *phost, uint16_t pport,
+                  const proxy_route_t *route);
+int get_bw_stats(const char *uuid, const proxy_route_t *route,
                  char *out, size_t outlen);
 /* /is_linked: 1 = node attached to an EarnApp account, 0 = not linked yet,
  * -1 = check failed. user_out (optional) receives the linked account email. */
@@ -490,7 +816,8 @@ int  registry_add(node_registry_t *reg, const char *uuid);
 /* ===== Worker: one EarnApp peer node ===== */
 typedef struct worker {
     char uuid[EAPP_MAX_UUID];
-    pthread_t thread;
+    pthread_t thread;        /* unused by event-loop sessions (legacy field) */
+    int thread_started;      /* real daemon worker (0 for a test-hook record) */
 
     /* route (proxy or direct) */
     int direct;
@@ -498,6 +825,8 @@ typedef struct worker {
     char proxy_host[EAPP_MAX_HOSTNAME];
     char proxy_ip[64];        /* resolved proxy IP, for exit-IP verification */
     uint16_t proxy_port;
+    char proxy_user[128];     /* proxy credentials (empty = anonymous) */
+    char proxy_pass[128];
     size_t proxy_idx;         /* position in the alive list */
     size_t proxy_pool_idx;    /* index into the pool */
 
@@ -511,6 +840,7 @@ typedef struct worker {
 
     int connect_fails;
     atomic_int tunnel_fails;   /* consecutive agent-tunnel connect failures */
+    int registered;            /* control-plane registration succeeded for this worker */
 
     char cid[EAPP_MAX_CID];
     atomic_int tunnels;        /* active agent-tunnel sessions */
@@ -524,6 +854,16 @@ typedef struct worker {
 
     tls_ctx_t *tls_ctx;
     tls_conn_t *ws_conn;
+
+    /* Event-loop control session state (worker.c private; NULL in sync
+     * worker_session_* test use). */
+    void *loop_session;
+
+    /* Async session send queue (used only when ws_async is set on the loop
+     * thread; sync callers keep writing frames directly). */
+    int ws_async;
+    buf_t ws_tx;
+    size_t ws_tx_off;
 } worker_t;
 
 /* ===== Control-plane session (one worker) =====
@@ -550,6 +890,14 @@ int  worker_session_send_heartbeat(worker_t *w);
  * Requires a live ws_conn; not safe to call concurrently on one worker. */
 int  worker_session_handle_message(worker_t *w, int opcode, buf_t *payload);
 
+/* Event-loop control session: arm one worker on `loop` (async dial, WS parser
+ * and sender, heartbeat and reconnect timers; no per-node thread). Requires
+ * conn_lock initialized and no live session. Returns 0 on success. */
+int  worker_loop_start(worker_t *w, eapp_loop_t *loop);
+/* Tear down the worker's event-loop session, cancelling any in-flight dial and
+ * timers. Safe to call when the worker never started. */
+void worker_loop_stop(worker_t *w);
+
 /* Give this worker its own alive exit from the pool. Returns 0 on success,
  * -1 when no usable exit is left. Implemented in worker.c. */
 int proxy_assign_worker(worker_t *w);
@@ -566,8 +914,19 @@ int proxy_rotate_for_tunnel(worker_t *w);
 int daemon_shutting_down(void);
 void workers_request_shutdown(void);
 
-/* Daemon entry point: spawns one worker per active node plus supervisor and
- * maintainer threads, then blocks until shutdown. */
+/* Daemon entry point: spawns one worker per active node plus supervisor,
+ * maintainer and node-registry watcher threads, then blocks until shutdown. */
 int workers_run(node_registry_t *reg, proxy_pool_t *pool, int direct);
+/* Load `path` (normally EAPP_REGISTRY_FILE) and start a worker for every
+ * active uuid not already in the running fleet, so nodes registered via a
+ * separate `-n` process while this daemon runs join without a restart.
+ * Returns the number of new workers started, or -1 if the file cannot be
+ * loaded. Requires g_workers state initialised by workers_run in production;
+ * tests use the spawn hook below. */
+int workers_reconcile_registry_path(const char *path);
+/* Test seam: when set, reconcile reports each new uuid to the hook instead of
+ * creating a worker thread (the uuid is still recorded as known). Passing NULL
+ * clears the hook and releases hook-only records from the fleet. */
+void workers_set_spawn_test_hook(void (*hook)(const char *uuid));
 
 #endif /* EAPP_H */

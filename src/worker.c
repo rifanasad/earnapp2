@@ -28,8 +28,14 @@
 #include <arpa/inet.h>
 
 /* ===== Daemon state (owned here, not in tunnel.c) ===== */
-static worker_t *g_workers = NULL;
+static worker_t **g_workers = NULL;
 static int g_worker_count = 0;
+static int g_worker_cap = 0;
+static int g_next_worker_id = 0;
+static int g_direct_mode = 0;
+static int g_dry_pool_warned = 0;
+static pthread_mutex_t g_workers_mutex = PTHREAD_MUTEX_INITIALIZER;
+static void (*g_spawn_test_hook)(const char *uuid) = NULL;
 static volatile sig_atomic_t g_shutdown = 0;
 
 static proxy_pool_t *g_proxy_pool = NULL;
@@ -37,6 +43,9 @@ static size_t g_alive_count = 0;   /* stored atomically, computed under lock */
 static unsigned char *g_proxy_in_use = NULL;
 static size_t g_proxy_slots_cap = 0;
 static pthread_mutex_t g_proxy_list_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* Active event loop for async-signal-safe shutdown wakeup (main sets it around
+ * loop_run; workers_request_shutdown only stores the flag and wakes epoll). */
+static eapp_loop_t *volatile g_active_loop = NULL;
 
 #define WORKER_STALL_TIMEOUT_MS 600000ULL
 #define SUPERVISOR_TICK_S 10
@@ -46,26 +55,47 @@ static pthread_mutex_t g_proxy_list_mutex = PTHREAD_MUTEX_INITIALIZER;
 #define WORKER_RECV_POLL_S 1
 #define WORKER_CONNECT_FAIL_THRESHOLD 3
 
-static sdk_config_t g_cfg;
+/* sdk_config's activity interval is the only field workers consume. Fetching
+ * the config must not block startup: workers begin with the documented default
+ * (10 minutes) and pick up the server value as soon as the fetch completes. */
+static atomic_long g_activity_interval_ms;
+
+typedef struct {
+    long activity_interval_ms;
+} config_job_t;
+
+static void config_fetch_work(void *arg) {
+    config_job_t *job = (config_job_t *)arg;
+    sdk_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    config_fetch(&cfg, EAPP_APPID, EAPP_VERSION);
+    if (cfg.activity_interval_ms > 0)
+        job->activity_interval_ms = cfg.activity_interval_ms;
+}
+
+static void config_fetch_done(void *arg) {
+    config_job_t *job = (config_job_t *)arg;
+    if (job->activity_interval_ms > 0)
+        atomic_store_explicit(&g_activity_interval_ms,
+                              job->activity_interval_ms,
+                              memory_order_release);
+    free(job);
+}
+
+/* Event-loop control session state (private, pointer kept in worker_t). */
+typedef struct loop_session loop_session_t;
+static int session_async_send(worker_t *w, int opcode, const void *data,
+                              size_t len);
 
 int daemon_shutting_down(void) { return g_shutdown != 0; }
 /* Async-signal-safe: a signal handler may call this. */
-void workers_request_shutdown(void) { g_shutdown = 1; }
+void workers_request_shutdown(void) {
+    g_shutdown = 1;
+    eapp_loop_t *loop = g_active_loop;
+    if (loop) loop_quit(loop);
+}
 
 /* ===== Small helpers ===== */
-
-/* Sleep in short slices so shutdown/signals are observed promptly. Returns 1
- * when interrupted by shutdown, 0 when the full duration elapsed. */
-static int interruptible_sleep_ms(uint64_t ms) {
-    uint64_t deadline = time_ms() + ms;
-    for (;;) {
-        if (daemon_shutting_down()) return 1;
-        uint64_t now = time_ms();
-        if (now >= deadline) return 0;
-        uint64_t left = deadline - now;
-        sleep_ms((long)(left > 100 ? 100 : left));
-    }
-}
 
 static uint64_t rng_next(uint64_t *state) {
     uint64_t x = *state;
@@ -178,6 +208,8 @@ static int assign_worker(worker_t *w, int rotate) {
         w->proxy_pool_idx = (size_t)-1;
         w->proxy_host[0] = '\0';
         w->proxy_port = 0;
+        w->proxy_user[0] = '\0';
+        w->proxy_pass[0] = '\0';
         pthread_mutex_unlock(&w->conn_lock);
         pthread_mutex_unlock(&g_proxy_list_mutex);
         return -1;
@@ -189,6 +221,8 @@ static int assign_worker(worker_t *w, int rotate) {
     w->proxy_type = p->type;
     snprintf(w->proxy_host, EAPP_MAX_HOSTNAME, "%s", p->host);
     w->proxy_port = p->port;
+    snprintf(w->proxy_user, sizeof(w->proxy_user), "%s", p->user);
+    snprintf(w->proxy_pass, sizeof(w->proxy_pass), "%s", p->pass);
     if (g_proxy_in_use && chosen < g_proxy_slots_cap) g_proxy_in_use[chosen] = 1;
     pthread_mutex_unlock(&w->conn_lock);
     pthread_mutex_unlock(&g_proxy_list_mutex);
@@ -232,17 +266,24 @@ static void target_authority(const char *host, uint16_t port, char *out, size_t 
 }
 
 int worker_session_connect(worker_t *w) {
-    /* Stable route snapshot: rotation/tunnel failover may happen concurrently. */
+    /* Stable route snapshot: rotation/tunnel failover may happen concurrently.
+     * Credentials are copied too (never logged) so a rotation cannot rewrite
+     * them while this handshake is in flight. */
+    int direct;
     proxy_type_t route_type;
     char route_host[EAPP_MAX_HOSTNAME];
     uint16_t route_port;
+    char route_user[128], route_pass[128];
     char tgt_host[EAPP_MAX_HOSTNAME];
     uint16_t tgt_port;
 
     pthread_mutex_lock(&w->conn_lock);
+    direct = w->direct;
     route_type = w->proxy_type;
     snprintf(route_host, sizeof(route_host), "%s", w->proxy_host);
     route_port = w->proxy_port;
+    snprintf(route_user, sizeof(route_user), "%s", w->proxy_user);
+    snprintf(route_pass, sizeof(route_pass), "%s", w->proxy_pass);
     if (w->control_host[0]) {
         snprintf(tgt_host, sizeof(tgt_host), "%s", w->control_host);
         tgt_port = w->control_port ? w->control_port : 443;
@@ -253,35 +294,38 @@ int worker_session_connect(worker_t *w) {
     pthread_mutex_unlock(&w->conn_lock);
 
     if (daemon_shutting_down()) return -1;
-    if (!w->direct && (route_host[0] == '\0' || route_port == 0)) {
+    if (!direct && (route_host[0] == '\0' || route_port == 0)) {
         log_warn("Worker %s: no clean proxy available; staying offline", w->uuid);
         return -1;
     }
 
-    int sock = -1;
-    if (w->direct) {
-        sock = tcp_connect_host(tgt_host, tgt_port, WORKER_CONNECT_TIMEOUT_S);
-        if (sock < 0) return -1;
-    } else {
+    proxy_route_t route = {
+        .type = route_type,
+        .host = route_host,
+        .port = route_port,
+        .user = route_user,
+        .pass = route_pass,
+    };
+    if (!direct) {
         char proxy_ip[64] = {0};
         if (dns_resolve_a(route_host, proxy_ip, sizeof(proxy_ip)) == 0) {
             pthread_mutex_lock(&w->conn_lock);
             snprintf(w->proxy_ip, sizeof(w->proxy_ip), "%s", proxy_ip);
             pthread_mutex_unlock(&w->conn_lock);
         }
-        sock = tcp_connect_host(route_host, route_port, WORKER_CONNECT_TIMEOUT_S);
-        if (sock < 0) return -1;
-        int ok = (route_type == PROXY_SOCKS5)
-            ? socks5_handshake(sock, tgt_host, tgt_port, WORKER_CONNECT_TIMEOUT_S)
-            : http_connect_handshake(sock, tgt_host, tgt_port, WORKER_CONNECT_TIMEOUT_S);
-        if (!ok) { close(sock); return -1; }
     }
-    if (daemon_shutting_down()) { close(sock); return -1; }
 
     tls_ctx_t *ctx = tls_ctx_create(1, 1);
-    if (!ctx) { close(sock); return -1; }
-    tls_conn_t *conn = tls_attach_socket(ctx, sock, tgt_host, WORKER_TLS_TIMEOUT_S);
+    if (!ctx) return -1;
+    tls_conn_t *conn = proxy_tls_dial(ctx, direct ? NULL : &route, tgt_host,
+                                      tgt_host, tgt_port,
+                                      WORKER_TLS_TIMEOUT_S);
     if (!conn) { tls_ctx_free(ctx); return -1; }
+    if (daemon_shutting_down()) {
+        tls_close(conn);
+        tls_ctx_free(ctx);
+        return -1;
+    }
 
     char authority[EAPP_MAX_HOSTNAME + 16];
     target_authority(tgt_host, tgt_port, authority, sizeof(authority));
@@ -294,15 +338,15 @@ int worker_session_connect(worker_t *w) {
     w->tls_ctx = ctx;
     w->ws_conn = conn;
     pthread_mutex_lock(&w->conn_lock);
-    w->conn_fd = conn->sock;
+    w->conn_fd = tls_poll_fd(conn);
     pthread_mutex_unlock(&w->conn_lock);
     __atomic_store_n(&w->last_activity_ms, time_ms(), __ATOMIC_RELAXED);
 
-    if (w->direct) {
+    if (direct) {
         log_info("Worker %s: connected direct", w->uuid);
     } else {
         log_info("Worker %s: connected via %s://%s:%u", w->uuid,
-                 route_type == PROXY_SOCKS5 ? "socks5" : "http", route_host,
+                 proxy_type_name(route_type), route_host,
                  (unsigned)route_port);
     }
     return 0;
@@ -328,7 +372,8 @@ static json_value_t *wc_json_get(json_value_t *obj, const char *key) {
 }
 
 static int worker_send_text(worker_t *w, const char *text, size_t len) {
-    if (!w->ws_conn) return -1;
+    if (!w || !w->ws_conn) return -1;
+    if (w->ws_async) return session_async_send(w, 0x1, text, len);
     if (!ws_send_frame(w->ws_conn, 0x1, text, len)) return -1;
     return 0;
 }
@@ -509,7 +554,7 @@ static int handle_decline(worker_t *w, const char *dec_ip, const char *reason,
     }
 
     /* Rotate to a different exit immediately. When the pool is dry this
-     * clears proxy_host; worker_main waits for the maintainer to refill. */
+     * clears proxy_host; the session waits for the maintainer to refill. */
     int rotated = 1;
     if (!w->direct) rotated = (assign_worker(w, 1) == 0) ? 1 : 0;
 
@@ -678,315 +723,1018 @@ int worker_session_send_heartbeat(worker_t *w) {
     return 0;
 }
 
-/* ===== Worker thread ===== */
+/* ===== Event-loop control session =====
+ *
+ * One loop_session_t per worker, multiplexed on the daemon's single epoll
+ * loop: async dial (DNS/TCP/proxy/TLS/WS), incremental WS parsing, queued
+ * async writes, and heartbeat/reconnect timers. There is no per-node thread.
+ * The synchronous worker_session_* primitives above are reused for frame
+ * handling and heartbeats, so the mock-edge session tests and the live loop
+ * exercise identical command logic.
+ *
+ * Lifetime: the fleet holds one reference (released by worker_loop_stop);
+ * an in-flight registration work job holds an extra reference so its done
+ * callback can never observe a freed session. */
 
-/* One registration attempt round (3 internal tries). The route snapshot is
- * forwarded so registration can share the worker's exit when supported. */
-static int worker_try_register(worker_t *w) {
-    if (daemon_shutting_down()) return -1;
+#define SESSION_READ_CHUNK    16384
+#define SESSION_TX_CAP_BYTES  (4u * 1024u * 1024u)
+#define SESSION_WAIT_PROXY_MS 5000
+
+typedef struct loop_session {
+    worker_t *w;
+    eapp_loop_t *loop;
+    int refs;            /* owner (fleet) + in-flight work jobs */
+    int stopped;
+
+    tls_ctx_t *ctx;      /* owned target TLS context, reused across attempts */
+    tls_conn_t *conn;    /* owned live control connection */
+    ws_parser_t *parser; /* owned incremental WS parser */
+    eapp_dial_t *dial;   /* in-flight async dial (NULL when idle) */
+    char proxy_ip[64];   /* resolved proxy IP for the current attempt */
+
+    int fd;              /* underlying socket fd (tls_poll_fd); -1 when none */
+    int fd_reg;          /* fd currently registered with the loop */
+    int fd_events;       /* events the fd is registered with */
+    int want_write;      /* pending output: keep LOOP_WRITE armed */
+
+    uint64_t stagger_timer;
+    uint64_t beat_timer;
+    uint64_t retry_timer;
+    uint64_t rng;
+
+    int connected;
+    int got_frame;
+    uint64_t session_start;
+    uint64_t next_beat;
+    uint64_t beat_phase;
+    uint64_t beat_index;
+    uint64_t backoff_s;
+    int registered;      /* control-plane registration succeeded */
+    int reg_inflight;    /* registration work job in flight */
+} loop_session_t;
+
+/* Forward declarations (the state machine is mutually recursive). */
+static void session_on_fd(int fd, int events, void *arg);
+static void session_attempt(loop_session_t *s);
+static void session_finish(loop_session_t *s, int action);
+static void session_break(loop_session_t *s);
+static int  session_flush_tx(loop_session_t *s);
+static void session_read(loop_session_t *s);
+static void session_dispatch_frames(loop_session_t *s);
+static void session_teardown_conn(loop_session_t *s);
+static void session_start_dial(loop_session_t *s);
+static void session_submit_registration(loop_session_t *s);
+static void session_arm_heartbeat(loop_session_t *s);
+static void session_beat_cb(void *arg);
+static void session_attempt_cb(void *arg);
+static void session_dial_done(void *arg, tls_conn_t *conn, dial_result_t result);
+static void session_schedule_attempt(loop_session_t *s, uint64_t delay_ms);
+
+static void session_retain(loop_session_t *s) { if (s) s->refs++; }
+
+static void session_release(loop_session_t *s) {
+    if (!s) return;
+    if (--s->refs <= 0) free(s);
+}
+
+/* ---- timer / fd bookkeeping ---- */
+
+static void session_clear_timers(loop_session_t *s) {
+    if (s->stagger_timer) {
+        loop_timer_cancel(s->loop, s->stagger_timer);
+        s->stagger_timer = 0;
+    }
+    if (s->beat_timer) {
+        loop_timer_cancel(s->loop, s->beat_timer);
+        s->beat_timer = 0;
+    }
+    if (s->retry_timer) {
+        loop_timer_cancel(s->loop, s->retry_timer);
+        s->retry_timer = 0;
+    }
+}
+
+static void session_unreg_fd(loop_session_t *s) {
+    if (s->fd_reg && s->fd >= 0) loop_del_fd(s->loop, s->fd);
+    s->fd_reg = 0;
+    s->fd_events = 0;
+}
+
+/* (Re)arm the live connection's socket on the loop. READ stays on; WRITE is
+ * added only while output is pending so a writable socket cannot busy-loop. */
+static int session_arm_fd(loop_session_t *s) {
+    if (!s->conn) return -1;
+    int fd = tls_poll_fd(s->conn);
+    if (fd < 0) return -1;
+    int events = LOOP_READ | (s->want_write ? LOOP_WRITE : 0);
+    if (s->fd_reg && s->fd == fd) {
+        if (s->fd_events != events && loop_mod_fd(s->loop, fd, events) != 0)
+            return -1;
+        s->fd_events = events;
+        return 0;
+    }
+    if (s->fd_reg) session_unreg_fd(s);
+    if (loop_add_fd(s->loop, fd, events, session_on_fd, s) != 0) return -1;
+    s->fd = fd;
+    s->fd_reg = 1;
+    s->fd_events = events;
+    return 0;
+}
+
+/* ---- output path ----
+ * Frames are encoded into w->ws_tx (at ws_tx_off..len) and flushed through the
+ * async TLS writer. A blocked write is not an error: the bytes stay queued and
+ * flush when the socket becomes writable (want_write keeps LOOP_WRITE armed). */
+
+static int session_flush_tx(loop_session_t *s) {
+    worker_t *w = s->w;
+    if (!s->conn) return -1;
+    int rc = 0;
+    int wait = 0;
+    for (;;) {
+        if (w->ws_tx_off >= w->ws_tx.len) break;
+        int n = tls_write_events(s->conn, w->ws_tx.data + w->ws_tx_off,
+                                 w->ws_tx.len - w->ws_tx_off, &wait);
+        if (n < 0) { rc = -1; break; }
+        if (n > 0) {
+            w->ws_tx_off += (size_t)n;
+            if (wait & LOOP_WRITE) s->want_write = 1;
+            continue;
+        }
+        if (wait & LOOP_WRITE) s->want_write = 1;
+        break;
+    }
+    if (w->ws_tx_off >= w->ws_tx.len) {
+        buf_clear_drop(&w->ws_tx);
+        w->ws_tx_off = 0;
+        /* Nested (https:// proxy) sessions buffer parent output; make sure it
+         * is pushed before declaring the queue drained. */
+        int fw = 0;
+        int f = tls_flush_events(s->conn, &fw);
+        if (f < 0) {
+            rc = -1;
+        } else if (f == 0) {
+            if (fw & LOOP_WRITE) s->want_write = 1;
+        } else {
+            s->want_write = 0;
+        }
+    }
+    if (s->conn && !s->stopped) session_arm_fd(s);
+    return rc;
+}
+
+static int session_async_send(worker_t *w, int opcode, const void *data,
+                              size_t len) {
+    loop_session_t *s = (loop_session_t *)w->loop_session;
+    if (!s || s->stopped || !s->conn) return -1;
+    if (w->ws_tx.len - w->ws_tx_off > SESSION_TX_CAP_BYTES) return -1;
+    if (ws_encode_frame(opcode, data, len, &w->ws_tx) != 0) return -1;
+    return session_flush_tx(s);
+}
+
+/* ---- input path ---- */
+
+static void session_read(loop_session_t *s) {
+    for (;;) {
+        if (s->stopped || !s->conn) return;
+        unsigned char buf[SESSION_READ_CHUNK];
+        int wait = 0;
+        int n = tls_read_events(s->conn, buf, sizeof(buf), &wait);
+        if (n > 0) {
+            if (ws_parser_feed(s->parser, buf, (size_t)n) != 0) {
+                session_break(s);
+                return;
+            }
+            session_dispatch_frames(s);
+            continue; /* dispatch may have torn the session down */
+        }
+        if (n == 0) {
+            if (wait & LOOP_WRITE) s->want_write = 1;
+            session_arm_fd(s);
+            return;
+        }
+        session_break(s); /* EOF / fatal TLS error */
+        return;
+    }
+}
+
+static void session_dispatch_frames(loop_session_t *s) {
+    for (;;) {
+        if (s->stopped) return;
+        int op = 0;
+        buf_t payload;
+        memset(&payload, 0, sizeof(payload));
+        int r = ws_parser_next(s->parser, &op, &payload);
+        if (r < 0) { session_break(s); return; }
+        if (r == 0) return;
+        s->got_frame = 1;
+        if (op == 0x9) {
+            /* ping: answer with a pong carrying the same payload */
+            session_async_send(s->w, 0xA, payload.data, payload.len);
+            buf_free(&payload);
+            continue;
+        }
+        if (op == 0xA) { buf_free(&payload); continue; }
+        int action = worker_session_handle_message(s->w, op, &payload);
+        buf_free(&payload);
+        __atomic_store_n(&s->w->last_activity_ms, time_ms(), __ATOMIC_RELAXED);
+        if (action != WORKER_SESSION_CONTINUE) {
+            session_finish(s, action);
+            return;
+        }
+    }
+}
+
+static void session_on_fd(int fd, int events, void *arg) {
+    (void)fd;
+    loop_session_t *s = (loop_session_t *)arg;
+    if (!s || s->stopped) return;
+    if (events & LOOP_WRITE) {
+        if (session_flush_tx(s) == -1) { session_break(s); return; }
+        if (s->stopped || !s->conn) return;
+    }
+    if ((events & (LOOP_READ | LOOP_ERR)) && s->conn) session_read(s);
+}
+
+static void session_break(loop_session_t *s) {
+    if (s->stopped) return;
+    log_warn("Worker %s: connection lost", s->w->uuid);
+    session_finish(s, WORKER_SESSION_CLOSE);
+}
+
+/* ---- teardown / reconnect policy ---- */
+
+static void session_teardown_conn(loop_session_t *s) {
+    session_unreg_fd(s);
+    s->want_write = 0;
+    if (s->dial) { dial_cancel(s->dial); s->dial = NULL; }
+    if (s->conn) { tls_close(s->conn); s->conn = NULL; }
+    if (s->parser) { ws_parser_free(s->parser); s->parser = NULL; }
+    worker_t *w = s->w;
+    pthread_mutex_lock(&w->conn_lock);
+    w->ws_conn = NULL;
+    w->tls_ctx = NULL;
+    w->conn_fd = -1;
+    pthread_mutex_unlock(&w->conn_lock);
+    w->ws_async = 0;
+    buf_clear_drop(&w->ws_tx);
+    w->ws_tx_off = 0;
+    s->fd = -1;
+    s->connected = 0;
+    s->got_frame = 0;
+    s->session_start = 0;
+    s->next_beat = 0;
+    s->beat_index = 0;
+}
+
+static void session_schedule_attempt(loop_session_t *s, uint64_t delay_ms) {
+    if (s->stopped || daemon_shutting_down()) return;
+    if (s->retry_timer) {
+        loop_timer_cancel(s->loop, s->retry_timer);
+        s->retry_timer = 0;
+    }
+    s->retry_timer = loop_timer_once(s->loop, delay_ms, session_attempt_cb, s);
+}
+
+/* Post-session policy: healthy sessions reset the
+ * failure counter, repeated failures rotate the exit, and the reconnect delay
+ * backs off (1s..60s) with jitter. */
+static void session_finish(loop_session_t *s, int action) {
+    session_teardown_conn(s);
+    if (s->stopped || daemon_shutting_down()) return;
+    worker_t *w = s->w;
+
+    if (action == WORKER_SESSION_REDIRECT) {
+        s->backoff_s = 1;
+        session_schedule_attempt(s, 0);
+        return;
+    }
+    if (action == WORKER_SESSION_DECLINE) {
+        s->backoff_s = 1;
+        uint64_t until = w->cooldown_until_ms;
+        w->cooldown_until_ms = 0;
+        uint64_t now = time_ms();
+        if (until > now)
+            session_schedule_attempt(s, until - now);
+        else
+            session_schedule_attempt(s, 0);
+        return;
+    }
+
+    /* CLOSE */
+    uint64_t now = time_ms();
+    int healthy = s->connected && s->got_frame && s->session_start &&
+                  now - s->session_start >= 5000ULL;
+    if (healthy) {
+        w->connect_fails = 0;
+        s->backoff_s = 1;
+    } else if (!w->direct) {
+        if (++w->connect_fails >= WORKER_CONNECT_FAIL_THRESHOLD) {
+            if (proxy_rotate_for_tunnel(w))
+                log_warn("Worker %s: repeated session failures, rotated exit",
+                         w->uuid);
+            w->connect_fails = 0;
+        }
+    }
+    uint64_t delay_s = s->backoff_s + (rng_next(&s->rng) % (s->backoff_s + 1));
+    if (delay_s > 60) delay_s = 60;
+    s->backoff_s = s->backoff_s >= 60 ? 60 : s->backoff_s * 2;
+    if (s->backoff_s > 60) s->backoff_s = 60;
+    session_schedule_attempt(s, delay_s * 1000ULL);
+}
+
+/* ---- attempt: ensure exit, register once, then dial ---- */
+
+static void session_attempt_cb(void *arg) {
+    loop_session_t *s = (loop_session_t *)arg;
+    s->retry_timer = 0;
+    if (s->stopped || daemon_shutting_down()) return;
+    session_attempt(s);
+}
+
+static void session_stagger_cb(void *arg) {
+    loop_session_t *s = (loop_session_t *)arg;
+    s->stagger_timer = 0;
+    if (s->stopped || daemon_shutting_down()) return;
+    session_attempt(s);
+}
+
+static void session_attempt(loop_session_t *s) {
+    worker_t *w = s->w;
+    if (s->stopped || daemon_shutting_down()) return;
+    /* The pool may still be refilling (or the last exit was banned): wait for
+     * an exit instead of giving up on this worker permanently. */
+    if (!w->direct && !worker_has_proxy(w)) {
+        if (proxy_assign_worker(w) != 0) {
+            session_schedule_attempt(s, SESSION_WAIT_PROXY_MS);
+            return;
+        }
+    }
+    if (!s->registered && !s->reg_inflight) {
+        session_submit_registration(s);
+        return; /* the dial starts when registration completes */
+    }
+    session_start_dial(s);
+}
+
+/* ---- registration (blocking HTTP on the work pool) ---- */
+
+typedef struct {
+    loop_session_t *s;
+    int result;
+} reg_job_t;
+
+static void session_reg_work(void *arg) {
+    reg_job_t *job = (reg_job_t *)arg;
+    loop_session_t *s = job->s;
+    worker_t *w = s->w;
+    int direct;
     proxy_type_t ptype = PROXY_HTTP;
     char phost[EAPP_MAX_HOSTNAME] = {0};
+    char puser[128] = {0}, ppass[128] = {0};
     uint16_t pport = 0;
     pthread_mutex_lock(&w->conn_lock);
+    direct = w->direct;
     ptype = w->proxy_type;
-    if (!w->direct) snprintf(phost, sizeof(phost), "%s", w->proxy_host);
+    if (!direct) {
+        snprintf(phost, sizeof(phost), "%s", w->proxy_host);
+        snprintf(puser, sizeof(puser), "%s", w->proxy_user);
+        snprintf(ppass, sizeof(ppass), "%s", w->proxy_pass);
+    }
     pport = w->proxy_port;
     pthread_mutex_unlock(&w->conn_lock);
 
+    proxy_route_t route = {
+        .type = ptype,
+        .host = phost[0] ? phost : NULL,
+        .port = pport,
+        .user = puser,
+        .pass = ppass,
+    };
+    const proxy_route_t *rp = (!direct && phost[0] && pport) ? &route : NULL;
+
     char install_url[1024] = {0};
-    int reg = register_node_attempts(w->uuid, ptype, phost[0] ? phost : NULL, pport,
-                                     install_url, sizeof(install_url), 3);
-    if (reg == 0) {
+    job->result = register_node_attempts(w->uuid, rp, install_url,
+                                         sizeof(install_url), 3);
+    if (job->result == 0) {
         /* install_device is re-run per worker on every start; the claim URL is
          * debug-only here so earnapp.com/r/ links surface only for genuinely
          * new nodes during -n registration (wait_for_linked.txt). */
         log_debug("Worker %s: registered OK -> %s", w->uuid, install_url);
-        return 0;
+    } else {
+        log_warn("Worker %s: registration failed; will retry on reconnect",
+                 w->uuid);
     }
-    log_warn("Worker %s: registration failed; will retry on reconnect", w->uuid);
-    return -1;
 }
 
-static void *worker_main(void *arg) {
-    worker_t *w = (worker_t *)arg;
-    uint64_t rng = ((uint64_t)time_ms() * 0x9e3779b97f4a7c15ULL) ^
-                   ((uint64_t)getpid() << 32) ^ (uint64_t)(w->worker_id + 1);
+static void session_reg_done(void *arg) {
+    reg_job_t *job = (reg_job_t *)arg;
+    loop_session_t *s = job->s;
+    int ok = (job->result == 0);
+    free(job);
+    if (!s->stopped) {
+        s->reg_inflight = 0;
+        if (ok) {
+            s->registered = 1;
+            s->w->registered = 1;
+        }
+        session_start_dial(s);
+    }
+    session_release(s);
+}
+
+static void session_submit_registration(loop_session_t *s) {
+    reg_job_t *job = calloc(1, sizeof(*job));
+    if (!job) {
+        /* Out of memory: skip this registration cycle but still connect. */
+        session_start_dial(s);
+        return;
+    }
+    job->s = s;
+    s->reg_inflight = 1;
+    session_retain(s);
+    if (loop_submit(s->loop, session_reg_work, session_reg_done, job) != 0) {
+        s->reg_inflight = 0;
+        free(job);
+        session_release(s);
+        session_start_dial(s);
+    }
+}
+
+/* ---- dial ---- */
+
+static void session_start_dial(loop_session_t *s) {
+    if (s->stopped || daemon_shutting_down()) return;
+    worker_t *w = s->w;
+
+    /* Stable route snapshot: rotation/tunnel failover may happen concurrently. */
+    int direct;
+    proxy_type_t route_type;
+    char route_host[EAPP_MAX_HOSTNAME];
+    uint16_t route_port;
+    char route_user[128], route_pass[128];
+    char tgt_host[EAPP_MAX_HOSTNAME];
+    uint16_t tgt_port;
+    pthread_mutex_lock(&w->conn_lock);
+    direct = w->direct;
+    route_type = w->proxy_type;
+    snprintf(route_host, sizeof(route_host), "%s", w->proxy_host);
+    route_port = w->proxy_port;
+    snprintf(route_user, sizeof(route_user), "%s", w->proxy_user);
+    snprintf(route_pass, sizeof(route_pass), "%s", w->proxy_pass);
+    if (w->control_host[0]) {
+        snprintf(tgt_host, sizeof(tgt_host), "%s", w->control_host);
+        tgt_port = w->control_port ? w->control_port : 443;
+    } else {
+        snprintf(tgt_host, sizeof(tgt_host), "%s", EAPP_TLS_HOST);
+        tgt_port = EAPP_TLS_PORT;
+    }
+    pthread_mutex_unlock(&w->conn_lock);
+
+    if (!direct && (route_host[0] == '\0' || route_port == 0)) {
+        log_warn("Worker %s: no clean proxy available; staying offline", w->uuid);
+        session_schedule_attempt(s, SESSION_WAIT_PROXY_MS);
+        return;
+    }
+    if (!s->ctx) {
+        s->ctx = tls_ctx_create(1, 1);
+        if (!s->ctx) {
+            session_schedule_attempt(s, SESSION_WAIT_PROXY_MS);
+            return;
+        }
+    }
+
+    proxy_route_t route = {
+        .type = route_type,
+        .host = direct ? NULL : route_host,
+        .port = route_port,
+        .user = route_user,
+        .pass = route_pass,
+    };
+    s->proxy_ip[0] = '\0';
+    s->dial = dial_control_start(s->loop, s->ctx,
+                                 direct ? NULL : &route,
+                                 tgt_host, tgt_port,
+                                 "https://client.earnapp.com", "x-token",
+                                 WORKER_CONNECT_TIMEOUT_S,
+                                 s->proxy_ip, sizeof(s->proxy_ip),
+                                 session_dial_done, s);
+    if (!s->dial) {
+        log_warn("Worker %s: control dial start failed", w->uuid);
+        session_schedule_attempt(s, SESSION_WAIT_PROXY_MS);
+    }
+}
+
+/* ---- heartbeat ---- */
+
+static void session_beat_cb(void *arg) {
+    loop_session_t *s = (loop_session_t *)arg;
+    s->beat_timer = 0;
+    if (s->stopped || !s->conn || daemon_shutting_down()) return;
+    uint64_t now = time_ms();
+    if (now < s->next_beat) {
+        s->beat_timer = loop_timer_once(s->loop, s->next_beat - now,
+                                        session_beat_cb, s);
+        return;
+    }
+    if (worker_session_send_heartbeat(s->w) != 0) {
+        log_warn("Worker %s: status_send failed", s->w->uuid);
+        session_finish(s, WORKER_SESSION_CLOSE);
+        return;
+    }
+    __atomic_store_n(&s->w->last_activity_ms, time_ms(), __ATOMIC_RELAXED);
+    s->beat_index++;
+    now = time_ms();
+    long interval = atomic_load_explicit(&g_activity_interval_ms,
+                                         memory_order_acquire);
+    uint64_t period = (interval >= 1000) ? (uint64_t)interval : 1000ULL;
+    if (s->beat_index == 1) {
+        s->next_beat = now + period + s->beat_phase;
+    } else {
+        uint64_t candidate = s->next_beat + period;
+        s->next_beat = candidate > now + period ? candidate : now + period;
+    }
+    uint64_t delay = s->next_beat > now ? s->next_beat - now : 0;
+    s->beat_timer = loop_timer_once(s->loop, delay, session_beat_cb, s);
+}
+
+static void session_arm_heartbeat(loop_session_t *s) {
+    long interval = atomic_load_explicit(&g_activity_interval_ms,
+                                         memory_order_acquire);
+    uint64_t period = (interval >= 1000) ? (uint64_t)interval : 1000ULL;
+    uint64_t quarter_ms = period / 4;
+    if (quarter_ms > 30000ULL) quarter_ms = 30000ULL;
+    s->beat_phase = quarter_ms ? (rng_next(&s->rng) % (quarter_ms + 1)) : 0;
+    s->next_beat = time_ms();
+    s->beat_index = 0;
+    if (s->beat_timer) {
+        loop_timer_cancel(s->loop, s->beat_timer);
+        s->beat_timer = 0;
+    }
+    /* First beat is immediate, then period + phase. */
+    s->beat_timer = loop_timer_once(s->loop, 0, session_beat_cb, s);
+}
+
+/* ---- dial completion ---- */
+
+static void session_dial_done(void *arg, tls_conn_t *conn, dial_result_t result) {
+    loop_session_t *s = (loop_session_t *)arg;
+    s->dial = NULL;
+    if (s->stopped) {
+        if (conn) tls_close(conn);
+        return;
+    }
+    if (result != DIAL_OK || !conn) {
+        if (result != DIAL_ERR_CANCELLED && result != DIAL_ERR_SHUTDOWN)
+            log_warn("Worker %s: control connect failed (result=%d)",
+                     s->w->uuid, (int)result);
+        session_finish(s, WORKER_SESSION_CLOSE);
+        return;
+    }
+
+    worker_t *w = s->w;
+    s->conn = conn;
+    s->parser = ws_parser_new();
+    if (!s->parser) {
+        tls_close(conn);
+        s->conn = NULL;
+        log_warn("Worker %s: WS parser allocation failed", w->uuid);
+        session_finish(s, WORKER_SESSION_CLOSE);
+        return;
+    }
+    s->fd = tls_poll_fd(conn);
+    s->connected = 1;
+    s->got_frame = 0;
+    s->session_start = time_ms();
+    __atomic_store_n(&w->last_activity_ms, time_ms(), __ATOMIC_RELAXED);
+
+    int log_direct, log_ptype;
+    char log_phost[EAPP_MAX_HOSTNAME] = {0};
+    unsigned log_pport = 0;
+    pthread_mutex_lock(&w->conn_lock);
+    w->ws_conn = conn;
+    w->tls_ctx = s->ctx;
+    w->conn_fd = s->fd;
+    if (!w->direct && s->proxy_ip[0])
+        snprintf(w->proxy_ip, sizeof(w->proxy_ip), "%s", s->proxy_ip);
+    log_direct = w->direct;
+    log_ptype = (int)w->proxy_type;
+    snprintf(log_phost, sizeof(log_phost), "%s", w->proxy_host);
+    log_pport = w->proxy_port;
+    pthread_mutex_unlock(&w->conn_lock);
+
+    if (log_direct) {
+        log_info("Worker %s: connected direct", w->uuid);
+    } else {
+        log_info("Worker %s: connected via %s://%s:%u", w->uuid,
+                 proxy_type_name((proxy_type_t)log_ptype), log_phost, log_pport);
+    }
+
+    /* Feed any post-upgrade bytes the dialer buffered into the parser. */
+    if (conn->ws_pending.len > 0) {
+        int fr = ws_parser_feed(s->parser, conn->ws_pending.data,
+                                conn->ws_pending.len);
+        buf_clear_drop(&conn->ws_pending);
+        if (fr != 0) { session_break(s); return; }
+    }
+    if (session_arm_fd(s) != 0) { session_break(s); return; }
+    session_dispatch_frames(s);
+    if (s->stopped || !s->conn) return;
+    session_arm_heartbeat(s);
+}
+
+/* ---- public session lifecycle ---- */
+
+int worker_loop_start(worker_t *w, eapp_loop_t *loop) {
+    if (!w || !loop || w->loop_session) return -1;
+    loop_session_t *s = calloc(1, sizeof(*s));
+    if (!s) return -1;
+    s->w = w;
+    s->loop = loop;
+    s->refs = 1;
+    s->fd = -1;
+    s->backoff_s = 1;
+    s->registered = w->registered;
+    s->rng = ((uint64_t)time_ms() * 0x9e3779b97f4a7c15ULL) ^
+             ((uint64_t)getpid() << 32) ^ (uint64_t)(w->worker_id + 1);
+    w->loop_session = s;
+    w->ws_async = 1;
+    if (buf_init(&w->ws_tx, 256) != 0) {
+        w->ws_async = 0;
+        w->loop_session = NULL;
+        free(s);
+        return -1;
+    }
+    w->ws_tx_off = 0;
 
     /* Startup stagger: avoid N workers handshaking simultaneously. */
-    uint64_t stagger_ms = (uint64_t)w->worker_id * 100 + (rng_next(&rng) % 100);
-    if (interruptible_sleep_ms(stagger_ms)) {
-        log_info("Worker %s: stopped", w->uuid);
-        return NULL;
+    uint64_t stagger_ms =
+        (uint64_t)w->worker_id * 100 + (rng_next(&s->rng) % 100);
+    s->stagger_timer = loop_timer_once(loop, stagger_ms, session_stagger_cb, s);
+    if (!s->stagger_timer) {
+        w->ws_async = 0;
+        w->loop_session = NULL;
+        buf_free(&w->ws_tx);
+        free(s);
+        return -1;
     }
+    return 0;
+}
 
-    int registered = 0;
-    uint64_t backoff_s = 1;
-    w->running = 1;
+void worker_loop_stop(worker_t *w) {
+    if (!w || !w->loop_session) return;
+    loop_session_t *s = (loop_session_t *)w->loop_session;
+    s->stopped = 1;
+    w->loop_session = NULL;
+    w->ws_async = 0;
 
-    while (!daemon_shutting_down()) {
-        /* Pool may still be refilling (or the last exit was banned): wait for
-         * an exit instead of giving up on this worker permanently. */
-        if (!w->direct && !worker_has_proxy(w)) {
-            if (proxy_assign_worker(w) != 0) {
-                if (interruptible_sleep_ms(5000)) break;
-                continue;
-            }
-        }
-        if (!registered) {
-            if (worker_try_register(w) == 0) registered = 1;
-        }
-        if (daemon_shutting_down()) break;
+    session_clear_timers(s);
+    session_teardown_conn(s);
 
-        int action = WORKER_SESSION_CLOSE;
-        int connected = 0;
-        int got_frame = 0;
-        uint64_t session_start = 0;
-        w->running = 1;
+    buf_free(&w->ws_tx);
+    w->ws_tx_off = 0;
+    if (s->ctx) { tls_ctx_free(s->ctx); s->ctx = NULL; }
 
-        if (worker_session_connect(w) == 0) {
-            connected = 1;
-            session_start = time_ms();
+    /* Release the owner reference; an in-flight registration job keeps the
+     * session alive until its done callback runs (and frees it). */
+    session_release(s);
+}
+/* ===== Dynamic worker fleet (startup + live node registration) ===== */
 
-            uint64_t period = (g_cfg.activity_interval_ms >= 1000)
-                                  ? (uint64_t)g_cfg.activity_interval_ms : 1000ULL;
-            uint64_t quarter_ms = period / 4;
-            if (quarter_ms > 30000ULL) quarter_ms = 30000ULL;
-            uint64_t phase = quarter_ms ? (rng_next(&rng) % (quarter_ms + 1)) : 0;
-            uint64_t next_beat = time_ms();
-            uint64_t beat_index = 0;
+static int worker_uuid_known_locked(const char *uuid) {
+    for (int i = 0; i < g_worker_count; i++)
+        if (strcmp(g_workers[i]->uuid, uuid) == 0) return 1;
+    return 0;
+}
 
-            while (w->running && !daemon_shutting_down()) {
-                uint64_t now = time_ms();
-                if (now >= next_beat) {
-                    if (worker_session_send_heartbeat(w) != 0) {
-                        log_warn("Worker %s: status_send failed", w->uuid);
-                        action = WORKER_SESSION_CLOSE;
-                        w->running = 0;
-                        break;
-                    }
-                    __atomic_store_n(&w->last_activity_ms, time_ms(), __ATOMIC_RELAXED);
-                    beat_index++;
-                    now = time_ms();
-                    if (beat_index == 1) {
-                        next_beat = now + period + phase;
-                    } else {
-                        uint64_t candidate = next_beat + period;
-                        next_beat = candidate > now + period ? candidate : now + period;
-                    }
-                }
-
-                int opcode = 0;
-                buf_t payload;
-                if (buf_init(&payload, 1024) != 0) { action = WORKER_SESSION_CLOSE; break; }
-                int rr = ws_recv_frame(w->ws_conn, &opcode, &payload,
-                                       WORKER_RECV_POLL_S);
-                if (rr == -2) { buf_free(&payload); continue; }
-                if (rr <= 0) {
-                    if (opcode == 0x8)
-                        log_info("Worker %s: received close frame", w->uuid);
-                    else
-                        log_warn("Worker %s: connection lost", w->uuid);
-                    buf_free(&payload);
-                    action = WORKER_SESSION_CLOSE;
-                    break;
-                }
-                got_frame = 1;
-                action = worker_session_handle_message(w, opcode, &payload);
-                __atomic_store_n(&w->last_activity_ms, time_ms(), __ATOMIC_RELAXED);
-                buf_free(&payload);
-                if (action != WORKER_SESSION_CONTINUE) {
-                    w->running = 0;
-                    break;
-                }
-            }
-            if (daemon_shutting_down()) break;
-        } else {
-            action = WORKER_SESSION_CLOSE;
-        }
-
-        worker_session_disconnect(w);
-        w->running = 0;
-        if (daemon_shutting_down()) break;
-
-        if (action == WORKER_SESSION_REDIRECT) {
-            backoff_s = 1;
-            continue;
-        }
-
-        if (action == WORKER_SESSION_DECLINE) {
-            backoff_s = 1;
-            uint64_t until = w->cooldown_until_ms;
-            w->cooldown_until_ms = 0;
-            while (!daemon_shutting_down()) {
-                uint64_t now = time_ms();
-                if (now >= until) break;
-                __atomic_store_n(&w->last_activity_ms, now, __ATOMIC_RELAXED);
-                uint64_t rem = until - now;
-                if (interruptible_sleep_ms(rem > 1000 ? 1000 : rem)) break;
-            }
-            continue;
-        }
-
-        uint64_t now = time_ms();
-        int healthy = connected && got_frame && session_start &&
-                      now - session_start >= 5000ULL;
-        if (healthy) {
-            w->connect_fails = 0;
-            backoff_s = 1;
-        } else if (!w->direct) {
-            if (++w->connect_fails >= WORKER_CONNECT_FAIL_THRESHOLD) {
-                if (proxy_rotate_for_tunnel(w))
-                    log_warn("Worker %s: repeated session failures, rotated exit",
-                             w->uuid);
-                w->connect_fails = 0;
-            }
-        }
-
-        uint64_t delay_s = backoff_s + (rng_next(&rng) % (backoff_s + 1));
-        if (delay_s > 60) delay_s = 60;
-        backoff_s = backoff_s >= 60 ? 60 : backoff_s * 2;
-        if (backoff_s > 60) backoff_s = 60;
-        if (interruptible_sleep_ms(delay_s * 1000ULL)) break;
+static int spawn_worker_for_uuid(const char *uuid) {
+    if (!uuid || !uuid[0] || strlen(uuid) >= EAPP_MAX_UUID) return -1;
+    if (daemon_shutting_down()) return -1;
+    worker_t *w = calloc(1, sizeof(*w));
+    if (!w) {
+        log_error("Out of memory allocating worker %s", uuid);
+        return -1;
     }
+    snprintf(w->uuid, sizeof(w->uuid), "%s", uuid);
+    w->direct = g_direct_mode;
+    w->live_workers = 1;
+    w->conn_fd = -1;
+    w->worker_id = 0;
+    w->proxy_pool_idx = (size_t)-1;
+    w->cooldown_until_ms = 0;
+    pthread_mutex_init(&w->conn_lock, NULL);
+    atomic_init(&w->tunnels, 0);
+    atomic_init(&w->active_streams, 0);
+    atomic_init(&w->tunnel_fails, 0);
 
-    w->running = 0;
-    log_info("Worker %s: stopped", w->uuid);
-    return NULL;
+    pthread_mutex_lock(&g_workers_mutex);
+    if (worker_uuid_known_locked(uuid)) {
+        pthread_mutex_unlock(&g_workers_mutex);
+        pthread_mutex_destroy(&w->conn_lock);
+        free(w);
+        return 0;
+    }
+    if (g_worker_count >= g_worker_cap) {
+        int ncap = g_worker_cap ? g_worker_cap * 2 : 16;
+        worker_t **grown = realloc(g_workers, (size_t)ncap * sizeof(*grown));
+        if (!grown) {
+            pthread_mutex_unlock(&g_workers_mutex);
+            pthread_mutex_destroy(&w->conn_lock);
+            free(w);
+            log_error("Out of memory growing worker list for %s", uuid);
+            return -1;
+        }
+        g_workers = grown;
+        g_worker_cap = ncap;
+    }
+    w->worker_id = g_next_worker_id++;
+    g_workers[g_worker_count++] = w;
+    pthread_mutex_unlock(&g_workers_mutex);
+
+    if (g_spawn_test_hook) {
+        g_spawn_test_hook(uuid);
+        return 1;
+    }
+    if (!w->direct && proxy_assign_worker(w) != 0 && !g_dry_pool_warned) {
+        /* One notice for the fleet. A user-provided file is never refilled
+         * from providers, so do not promise a background fill there. */
+        if (eapp_proxy_user_provided())
+            log_warn("No usable proxy in the user-provided file; workers will "
+                     "retry and use any exit that becomes available");
+        else
+            log_warn("No clean proxy available yet; workers will attach when the "
+                     "background proxy fill produces exits");
+        g_dry_pool_warned = 1;
+    }
+    /* Arm the worker on the daemon's single event loop (no per-node thread). */
+    if (worker_loop_start(w, g_active_loop) != 0) {
+        log_error("Worker %s: failed to start event-loop session", w->uuid);
+        pthread_mutex_lock(&g_workers_mutex);
+        for (int i = 0; i < g_worker_count; i++) {
+            if (g_workers[i] == w) {
+                memmove(&g_workers[i], &g_workers[i + 1],
+                        (size_t)(g_worker_count - i - 1) * sizeof(*g_workers));
+                g_worker_count--;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_workers_mutex);
+        pthread_mutex_destroy(&w->conn_lock);
+        free(w);
+        return -1;
+    }
+    w->thread_started = 1;
+    return 1;
+}
+
+void workers_set_spawn_test_hook(void (*hook)(const char *uuid)) {
+    pthread_mutex_lock(&g_workers_mutex);
+    if (!hook) {
+        /* Release hook-only records so tests can leave the fleet empty. */
+        int out = 0;
+        for (int i = 0; i < g_worker_count; i++) {
+            worker_t *w = g_workers[i];
+            if (!w->thread_started) {
+                pthread_mutex_destroy(&w->conn_lock);
+                free(w);
+            } else {
+                g_workers[out++] = w;
+            }
+        }
+        g_worker_count = out;
+        if (out == 0) {
+            free(g_workers);
+            g_workers = NULL;
+            g_worker_cap = 0;
+            g_next_worker_id = 0;
+        }
+    }
+    g_spawn_test_hook = hook;
+    pthread_mutex_unlock(&g_workers_mutex);
+}
+
+int workers_reconcile_registry_path(const char *path) {
+    if (!path || !path[0] || daemon_shutting_down()) return 0;
+    node_registry_t reg;
+    if (registry_load(path, &reg) != 0) {
+        log_warn("Registry watcher: failed to load %s", path);
+        return -1;
+    }
+    int added = 0;
+    for (size_t i = 0; i < reg.count; i++) {
+        if (!reg.nodes[i].active) continue;
+        if (daemon_shutting_down()) break;
+        pthread_mutex_lock(&g_workers_mutex);
+        int known = worker_uuid_known_locked(reg.nodes[i].uuid);
+        pthread_mutex_unlock(&g_workers_mutex);
+        if (known) continue;
+        if (spawn_worker_for_uuid(reg.nodes[i].uuid) == 1) {
+            added++;
+            log_info("Worker %s: new node in %s, starting worker",
+                     reg.nodes[i].uuid, path);
+        }
+    }
+    registry_free(&reg);
+    if (added > 0)
+        log_info("Registry watcher: started %d new worker(s)", added);
+    return added;
+}
+
+/* New nodes are promoted into nodes.txt by a separate `-n` process (atomic
+ * rename). Poll the registry on the loop and bring their workers up without a
+ * restart. */
+static void registry_watcher_cb(void *arg) {
+    (void)arg;
+    if (daemon_shutting_down()) return;
+    workers_reconcile_registry_path(EAPP_REGISTRY_FILE);
 }
 
 /* ===== Supervisor ===== */
 
-static void *worker_supervisor(void *arg) {
+/* Watchdog + stall breaker on the loop. A session whose control socket has
+ * been idle past the stall timeout is force-closed (shutdown(2)); the next
+ * read error makes the session reconnect with backoff. */
+static void worker_supervisor_cb(void *arg) {
     (void)arg;
-    while (!daemon_shutting_down()) {
-        for (int s = 0; s < SUPERVISOR_TICK_S && !daemon_shutting_down(); s++) {
-            if (interruptible_sleep_ms(1000)) break;
-        }
-        if (daemon_shutting_down()) break;
-        sd_notify("WATCHDOG=1");
-        uint64_t now = time_ms();
-        for (int i = 0; i < g_worker_count; i++) {
-            worker_t *w = &g_workers[i];
-            pthread_mutex_lock(&w->conn_lock);
-            int fd = w->conn_fd;
-            if (fd >= 0) {
-                uint64_t last = __atomic_load_n(&w->last_activity_ms, __ATOMIC_RELAXED);
-                if (last != 0 && now - last > WORKER_STALL_TIMEOUT_MS) {
-                    log_warn("SUPERVISOR: worker %s idle, forcing reconnect", w->uuid);
-                    shutdown(fd, SHUT_RDWR);
-                    __atomic_store_n(&w->last_activity_ms, now, __ATOMIC_RELAXED);
-                }
+    if (daemon_shutting_down()) return;
+    sd_notify("WATCHDOG=1");
+    uint64_t now = time_ms();
+    pthread_mutex_lock(&g_workers_mutex);
+    for (int i = 0; i < g_worker_count; i++) {
+        worker_t *w = g_workers[i];
+        pthread_mutex_lock(&w->conn_lock);
+        int fd = w->conn_fd;
+        if (fd >= 0) {
+            uint64_t last = __atomic_load_n(&w->last_activity_ms, __ATOMIC_RELAXED);
+            if (last != 0 && now - last > WORKER_STALL_TIMEOUT_MS) {
+                log_warn("SUPERVISOR: worker %s idle, forcing reconnect", w->uuid);
+                shutdown(fd, SHUT_RDWR);
+                __atomic_store_n(&w->last_activity_ms, now, __ATOMIC_RELAXED);
             }
-            pthread_mutex_unlock(&w->conn_lock);
         }
+        pthread_mutex_unlock(&w->conn_lock);
     }
-    return NULL;
+    pthread_mutex_unlock(&g_workers_mutex);
 }
 
-/* ===== Pool maintainer ===== */
+/* ===== Pool maintainer =====
+ *
+ * Loop-driven: a 1s tick decides when the next pass is due and submits the
+ * blocking fetch/probe/geo/merge + housekeeping work to the loop's bounded
+ * work pool. Only one pass runs at a time (busy guard). Cadence and policy
+ * match the original maintainer thread exactly:
+ *   - dry pool: first fill immediately, then 10s -> 20s -> 40s -> 60s retries
+ *   - normal: refill when alive < 80 or > 600s since the last refill (gated by
+ *     last_refill == 0 or > 120s), housekeeping every 60s, reval every 2nd
+ *     housekeeping tick
+ *   - -pf user file: never refetch from providers; housekeeping/reval still run
+ *   - every successful fill/top-up persists via proxy_pool_merge_alive
+ *
+ * Threading: busy/next_run_ms/timer_id live on the loop thread (tick writes,
+ * done writes, tick reads); last_refill/last_housekeeping/empty_retry_ms/
+ * reval_tick/seq are touched only by the serialized work job. */
 
-static void *proxy_maintainer(void *arg) {
-    (void)arg;
-    uint64_t last_refill = 0;
-    int reval_tick = 0;
-    while (!daemon_shutting_down()) {
-        for (int s = 0; s < 60 && !daemon_shutting_down(); s++) {
-            if (interruptible_sleep_ms(1000)) break;
-        }
-        if (daemon_shutting_down()) break;
-        if (!g_proxy_pool) continue;
+typedef struct maintainer {
+    eapp_loop_t *loop;
+    uint64_t timer_id;
+    int busy;              /* loop thread only */
+    uint64_t next_run_ms;  /* loop thread only */
+    /* work-job private (serialized by busy) */
+    uint64_t last_refill;
+    uint64_t last_housekeeping;
+    uint64_t empty_retry_ms;  /* 10s -> 20s -> 40s -> 60s when pool dry */
+    int reval_tick;
+    int seq;
+} maintainer_t;
 
-        uint64_t now = time_ms();
-        size_t alive = alive_count();
-        /* -pf: the user supplied the proxy file; never auto-fetch from providers
-         * (the reval/probe and file-merge passes below still run). */
-        if (!eapp_proxy_user_provided() &&
-            (alive < 80 || now - last_refill > 600000ULL)) {
-            if (last_refill == 0 || now - last_refill > 120000ULL) {
-                last_refill = now;
-                proxy_pool_t cand;
-                memset(&cand, 0, sizeof(cand));
-                int got = proxy_pool_fetch_api_sources(&cand);
-                static int seq = 0;
-                if (alive == 0 || ++seq % 5 == 0)
-                    got += proxy_pool_fetch_sources(&cand);
-                if (got > 0) {
-                    size_t cap = proxy_only_country_active() ? 12000 : 4500;
-                    if (cand.count > cap) cand.count = cap;
-                    proxy_pool_test_all(&cand, 128, 8, 0, 0);
-                    proxy_pool_filter_countries(&cand);
-                    if (daemon_shutting_down()) {
-                        proxy_pool_free(&cand);
-                        break;
-                    }
+static maintainer_t *g_maint = NULL;
+
+typedef struct {
+    maintainer_t *m;
+    uint64_t next_run_ms;
+} maint_job_t;
+
+static void maintainer_work(void *arg) {
+    maint_job_t *job = (maint_job_t *)arg;
+    maintainer_t *m = job->m;
+    uint64_t now = time_ms();
+
+    if (daemon_shutting_down() || !g_proxy_pool) {
+        job->next_run_ms = now + 60000ULL;
+        return;
+    }
+
+    size_t alive = alive_count();
+    /* -pf: the user supplied the proxy file; never auto-fetch from providers
+     * (the reval/probe and file-merge passes below still run). */
+    if (!eapp_proxy_user_provided() &&
+        (alive < 80 || now - m->last_refill > 600000ULL)) {
+        int due;
+        if (alive == 0)
+            due = (m->last_refill == 0 ||
+                   now - m->last_refill >= m->empty_retry_ms);
+        else
+            due = (m->last_refill == 0 || now - m->last_refill > 120000ULL);
+        if (due) {
+            int initial = (m->last_refill == 0);
+            m->last_refill = now;
+            proxy_pool_t cand;
+            memset(&cand, 0, sizeof(cand));
+            /* Bound the whole refill walk: at most 60s for provider fetch,
+             * 90s for liveness probes, 120s for the geo pass. */
+            uint64_t fetch_deadline = now + 60000ULL;
+            int got = proxy_pool_fetch_api_sources_deadline(&cand,
+                                                            fetch_deadline);
+            if (alive == 0 || ++m->seq % 5 == 0)
+                got += proxy_pool_fetch_sources_deadline(&cand,
+                                                         fetch_deadline);
+            if (got > 0) {
+                /* The first dry-pool fill gets the full bootstrap candidate
+                 * budget; later top-ups stay cheaper. */
+                size_t cap = (initial || proxy_only_country_active())
+                                 ? 12000 : 4500;
+                if (cand.count > cap) cand.count = cap;
+                uint64_t probe_start = time_ms();
+                proxy_pool_test_all(&cand, 128, 8, 0,
+                                    probe_start + 90000ULL);
+                proxy_pool_filter_countries_deadline(&cand,
+                                                     probe_start + 120000ULL);
+                if (!daemon_shutting_down()) {
                     pthread_mutex_lock(&g_proxy_list_mutex);
-                    int merged = 0;
-                    for (size_t i = 0; i < cand.count && merged < 600; i++) {
-                        proxy_t *cp = &cand.proxies[i];
-                        if (!cp->alive) continue;
-                        int dup = 0;
-                        for (size_t j = 0; j < g_proxy_pool->count; j++) {
-                            proxy_t *p = &g_proxy_pool->proxies[j];
-                            if (p->port == cp->port &&
-                                strcmp(p->host, cp->host) == 0) {
-                                dup = 1;
-                                if (!p->alive && !p->banned) {
-                                    p->alive = 1;
-                                    p->last_check = time(NULL);
-                                    merged++;
-                                }
-                                break;
-                            }
-                        }
-                        if (dup) continue;
-                        if (proxy_pool_add(g_proxy_pool, cp->type, cp->host, cp->port) == 0)
-                            merged++;
-                    }
+                    /* Persist every successful background fill (first fill or
+                     * a later top-up) so the next start loads proxies.txt
+                     * instead of fetching everything again. Appending keeps
+                     * existing pool indices stable and save only reads them. */
+                    int merged = proxy_pool_merge_alive(g_proxy_pool, &cand,
+                                                        600, EAPP_PROXY_FILE);
                     ensure_proxy_slots_locked();
                     rebuild_alive_locked();
                     pthread_mutex_unlock(&g_proxy_list_mutex);
-                    if (merged) log_info("Proxy self-refill: +%d validated", merged);
+                    if (merged)
+                        log_info("Proxy self-refill: +%d validated", merged);
                 }
-                proxy_pool_free(&cand);
+            }
+            proxy_pool_free(&cand);
+            /* The first fill may have just written proxies.txt; keep the
+             * file-reimport/revalidation pass on its normal 60s cadence so
+             * it does not immediately geo-filter the same survivors twice. */
+            if (initial) m->last_housekeeping = time_ms();
+            if (!daemon_shutting_down() && alive_count() == 0) {
+                if (m->empty_retry_ms < 60000) {
+                    m->empty_retry_ms *= 2;
+                    if (m->empty_retry_ms > 60000) m->empty_retry_ms = 60000;
+                }
+            } else if (alive_count() > 0) {
+                m->empty_retry_ms = 10000;
             }
         }
+    }
+
+    /* File re-import and periodic revalidation stay on the original 60s
+     * cadence even while a dry pool is being retried sooner. */
+    now = time_ms();
+    if (m->last_housekeeping && now - m->last_housekeeping >= 60000ULL &&
+        !daemon_shutting_down()) {
+        m->last_housekeeping = now;
 
         proxy_pool_t fresh;
         memset(&fresh, 0, sizeof(fresh));
         if (proxy_pool_load(EAPP_PROXY_FILE, &fresh) > 0) {
             proxy_pool_filter_countries(&fresh);
-            if (daemon_shutting_down()) {
-                proxy_pool_free(&fresh);
-                break;
-            }
-            pthread_mutex_lock(&g_proxy_list_mutex);
-            for (size_t i = 0; i < fresh.count; i++) {
-                proxy_t *fp = &fresh.proxies[i];
-                int found = 0;
-                for (size_t j = 0; j < g_proxy_pool->count; j++) {
-                    proxy_t *p = &g_proxy_pool->proxies[j];
-                    if (p->port == fp->port && strcmp(p->host, fp->host) == 0) {
-                        if (fp->banned) { p->banned = 1; p->alive = 0; }
-                        found = 1;
-                        break;
+            if (!daemon_shutting_down()) {
+                pthread_mutex_lock(&g_proxy_list_mutex);
+                for (size_t i = 0; i < fresh.count; i++) {
+                    proxy_t *fp = &fresh.proxies[i];
+                    int found = 0;
+                    for (size_t j = 0; j < g_proxy_pool->count; j++) {
+                        proxy_t *p = &g_proxy_pool->proxies[j];
+                        if (p->port == fp->port &&
+                            strcmp(p->host, fp->host) == 0) {
+                            if (fp->banned) { p->banned = 1; p->alive = 0; }
+                            found = 1;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        if (proxy_pool_add_ex(g_proxy_pool, fp->type,
+                                              fp->host, fp->port,
+                                              fp->user, fp->pass) == 0) {
+                            proxy_t *np =
+                                &g_proxy_pool->proxies[g_proxy_pool->count - 1];
+                            np->banned = fp->banned;
+                            np->alive = fp->banned ? 0 : 1;
+                        }
                     }
                 }
-                if (!found) {
-                    if (proxy_pool_add(g_proxy_pool, fp->type, fp->host, fp->port) == 0) {
-                        proxy_t *np = &g_proxy_pool->proxies[g_proxy_pool->count - 1];
-                        np->banned = fp->banned;
-                        np->alive = fp->banned ? 0 : 1;
-                    }
-                }
+                ensure_proxy_slots_locked();
+                rebuild_alive_locked();
+                pthread_mutex_unlock(&g_proxy_list_mutex);
             }
-            ensure_proxy_slots_locked();
-            rebuild_alive_locked();
-            pthread_mutex_unlock(&g_proxy_list_mutex);
         }
         proxy_pool_free(&fresh);
 
-        if (++reval_tick >= 2) {
-            reval_tick = 0;
+        if (++m->reval_tick >= 2) {
+            m->reval_tick = 0;
             proxy_pool_t probe;
             memset(&probe, 0, sizeof(probe));
             pthread_mutex_lock(&g_proxy_list_mutex);
@@ -997,37 +1745,80 @@ static void *proxy_maintainer(void *arg) {
                 if (!p->alive || p->banned) continue;
                 /* Skip exits currently carrying traffic: a busy proxy looks
                  * slow and would be falsely dropped from the pool. */
-                if (g_proxy_in_use && i < g_proxy_slots_cap && g_proxy_in_use[i])
+                if (g_proxy_in_use && i < g_proxy_slots_cap &&
+                    g_proxy_in_use[i])
                     continue;
-                if (proxy_pool_add(&probe, p->type, p->host, p->port) == 0) picked++;
+                if (proxy_pool_add_ex(&probe, p->type, p->host, p->port,
+                                      p->user, p->pass) == 0) picked++;
             }
             pthread_mutex_unlock(&g_proxy_list_mutex);
             if (probe.count > 0) {
                 proxy_pool_test_all(&probe, 48, 8, 0, 0);
-                if (daemon_shutting_down()) {
-                    proxy_pool_free(&probe);
-                    break;
-                }
-                pthread_mutex_lock(&g_proxy_list_mutex);
-                for (size_t i = 0; i < probe.count; i++) {
-                    if (probe.proxies[i].alive) continue;
-                    for (size_t j = 0; j < g_proxy_pool->count; j++) {
-                        proxy_t *p = &g_proxy_pool->proxies[j];
-                        if (p->port == probe.proxies[i].port &&
-                            strcmp(p->host, probe.proxies[i].host) == 0) {
-                            p->alive = 0;
-                            break;
+                if (!daemon_shutting_down()) {
+                    pthread_mutex_lock(&g_proxy_list_mutex);
+                    for (size_t i = 0; i < probe.count; i++) {
+                        if (probe.proxies[i].alive) continue;
+                        for (size_t j = 0; j < g_proxy_pool->count; j++) {
+                            proxy_t *p = &g_proxy_pool->proxies[j];
+                            if (p->port == probe.proxies[i].port &&
+                                strcmp(p->host, probe.proxies[i].host) == 0) {
+                                p->alive = 0;
+                                break;
+                            }
                         }
                     }
+                    rebuild_alive_locked();
+                    pthread_mutex_unlock(&g_proxy_list_mutex);
+                    log_info("Proxy probe done, pool now %zu alive",
+                             alive_count());
                 }
-                rebuild_alive_locked();
-                pthread_mutex_unlock(&g_proxy_list_mutex);
-                log_info("Proxy probe done, pool now %zu alive", alive_count());
             }
             proxy_pool_free(&probe);
         }
     }
-    return NULL;
+
+    /* Next-pass pacing: the original top-of-loop sleep computation. A dry
+     * pool retries on the capped exponential backoff; otherwise 60s. */
+    uint64_t sleep_s = 60;
+    if (!eapp_proxy_user_provided() && g_proxy_pool && alive_count() == 0) {
+        if (m->last_refill == 0) {
+            sleep_s = 0;
+        } else {
+            uint64_t ms = m->empty_retry_ms < 1000 ? 1000 : m->empty_retry_ms;
+            sleep_s = (ms + 999) / 1000;
+            if (sleep_s < 1) sleep_s = 1;
+            if (sleep_s > 60) sleep_s = 60;
+        }
+    }
+    job->next_run_ms = time_ms() + sleep_s * 1000ULL;
+}
+
+static void maintainer_done(void *arg) {
+    maint_job_t *job = (maint_job_t *)arg;
+    maintainer_t *m = job->m;
+    m->next_run_ms = job->next_run_ms;
+    m->busy = 0;
+    free(job);
+}
+
+static void maintainer_tick_cb(void *arg) {
+    maintainer_t *m = (maintainer_t *)arg;
+    if (daemon_shutting_down() || m->busy) return;
+    uint64_t now = time_ms();
+    if (now < m->next_run_ms) return;
+    m->busy = 1;
+    maint_job_t *job = calloc(1, sizeof(*job));
+    if (!job) {
+        m->busy = 0;
+        m->next_run_ms = now + 60000ULL;
+        return;
+    }
+    job->m = m;
+    if (loop_submit(m->loop, maintainer_work, maintainer_done, job) != 0) {
+        free(job);
+        m->busy = 0;
+        m->next_run_ms = now + 60000ULL;
+    }
 }
 
 /* ===== Public entry point ===== */
@@ -1037,21 +1828,41 @@ int workers_run(node_registry_t *reg, proxy_pool_t *pool, int direct) {
         log_error("No nodes to run");
         return 1;
     }
+    g_direct_mode = direct;
+    g_dry_pool_warned = 0;
     g_proxy_pool = pool;
     g_proxy_slots_cap = pool->count ? pool->count : 1;
     g_proxy_in_use = calloc(g_proxy_slots_cap, sizeof(unsigned char));
-    rebuild_alive_locked();
-
-    g_workers = calloc(reg->count, sizeof(worker_t));
-    if (!g_workers) {
-        log_error("Out of memory allocating %zu workers", reg->count);
+    if (!g_proxy_in_use) {
+        log_error("Out of memory allocating proxy busy bitmap");
         detach_proxy_pool();
         return 1;
     }
+    rebuild_alive_locked();
 
-    config_fetch(&g_cfg, EAPP_APPID, EAPP_VERSION);
-    /* Heartbeats must start immediately even if the config fetch failed. */
-    if (g_cfg.activity_interval_ms <= 0) g_cfg.activity_interval_ms = 600000;
+    /* One event loop multiplexes every control session, the registry watcher,
+     * the supervisor and the proxy maintainer. No per-node threads. */
+    eapp_loop_t *loop = loop_create();
+    if (!loop) {
+        log_error("Failed to create event loop");
+        detach_proxy_pool();
+        return 1;
+    }
+    g_active_loop = loop;
+
+    /* Fetch sdk_config off the startup path. The default heartbeat interval is
+     * already the documented master value, so workers can start immediately;
+     * the fetched value is picked up atomically by the next session. */
+    atomic_store_explicit(&g_activity_interval_ms, 600000,
+                          memory_order_relaxed);
+    config_job_t *cfg_job = calloc(1, sizeof(*cfg_job));
+    if (cfg_job &&
+        loop_submit(loop, config_fetch_work, config_fetch_done, cfg_job) == 0) {
+        /* completion stores the interval atomically */
+    } else {
+        free(cfg_job);
+        log_warn("Failed to submit config fetch; using defaults");
+    }
 
     /* Normal runs trust nodes.txt and do not call /is_linked: link checks and
      * promotion belong to the -n wait flow (registration_wait_linked). */
@@ -1059,59 +1870,81 @@ int workers_run(node_registry_t *reg, proxy_pool_t *pool, int direct) {
     for (size_t i = 0; i < reg->count; i++) {
         if (daemon_shutting_down()) break;
         if (!reg->nodes[i].active) continue;
-        const char *uuid = reg->nodes[i].uuid;
-
-        worker_t *w = &g_workers[wi];
-        snprintf(w->uuid, EAPP_MAX_UUID, "%s", uuid);
-        w->direct = direct;   /* --direct uses the home IP, no proxy */
-        w->live_workers = 1;
-        w->conn_fd = -1;
-        w->worker_id = wi;
-        w->cooldown_until_ms = 0;
-        pthread_mutex_init(&w->conn_lock, NULL);
-        w->proxy_pool_idx = (size_t)-1;
-        if (!direct && proxy_assign_worker(w) != 0)
-            log_warn("Worker %s: no clean proxy available; will retry", w->uuid);
-        if (pthread_create(&w->thread, NULL, worker_main, w) != 0) {
-            log_error("Worker %s: failed to start thread", w->uuid);
-            pthread_mutex_destroy(&w->conn_lock);
-            continue;
-        }
-        wi++;
+        if (spawn_worker_for_uuid(reg->nodes[i].uuid) == 1) wi++;
     }
-    g_worker_count = wi;
     if (wi == 0) {
+        g_active_loop = NULL;
+        loop_destroy(loop);
         detach_proxy_pool();
         if (daemon_shutting_down()) return 0;
         log_error("No active nodes to run");
         return 1;
     }
 
-    pthread_t maintainer_thread;
-    int maintainer_started = 0;
+    /* Pool maintainer (non-direct): loop timer + bounded work pool. */
     if (!direct) {
-        if (pthread_create(&maintainer_thread, NULL, proxy_maintainer, NULL) == 0)
-            maintainer_started = 1;
-        else
-            log_warn("Failed to start proxy maintainer thread");
+        g_maint = calloc(1, sizeof(*g_maint));
+        if (g_maint) {
+            g_maint->loop = loop;
+            g_maint->last_housekeeping = time_ms();
+            g_maint->empty_retry_ms = 10000;
+            g_maint->next_run_ms = time_ms(); /* first fill runs immediately */
+            g_maint->timer_id =
+                loop_timer_every(loop, 1000, maintainer_tick_cb, g_maint);
+            if (!g_maint->timer_id) {
+                free(g_maint);
+                g_maint = NULL;
+                log_warn("Failed to arm proxy maintainer timer");
+            }
+        } else {
+            log_warn("Out of memory allocating proxy maintainer");
+        }
     }
 
-    log_info("Starting %d workers%s", wi, direct ? " (direct)" : "");
+    /* Pick up nodes linked by a separate -n process while this daemon runs. */
+    uint64_t watcher_timer =
+        loop_timer_every(loop, 1000, registry_watcher_cb, NULL);
+    if (!watcher_timer)
+        log_warn("Failed to arm registry watcher timer");
 
-    pthread_t supervisor_thread;
-    int supervisor_started = 0;
-    if (pthread_create(&supervisor_thread, NULL, worker_supervisor, NULL) == 0)
-        supervisor_started = 1;
-    else
-        log_warn("Failed to start supervisor thread");
+    uint64_t supervisor_timer =
+        loop_timer_every(loop, (uint64_t)SUPERVISOR_TICK_S * 1000ULL,
+                         worker_supervisor_cb, NULL);
+    if (!supervisor_timer)
+        log_warn("Failed to arm supervisor timer");
+
     sd_notify("READY=1\nSTATUS=workers running");
+    log_info("Starting %d workers%s on one event loop", wi,
+             direct ? " (direct)" : "");
 
+    /* Run until shutdown (signal -> workers_request_shutdown -> loop_quit).
+     * A signal that landed before g_active_loop was published only set the
+     * flag; convert it into a quit before entering the loop. */
+    if (daemon_shutting_down()) loop_quit(loop);
+    loop_run(loop);
+
+    /* Stop every control session on the (now idle) loop, then tear the loop
+     * down; loop_destroy drains completions posted by in-flight work jobs. */
+    pthread_mutex_lock(&g_workers_mutex);
     for (int i = 0; i < g_worker_count; i++)
-        pthread_join(g_workers[i].thread, NULL);
-    if (supervisor_started) pthread_join(supervisor_thread, NULL);
-    if (maintainer_started) pthread_join(maintainer_thread, NULL);
+        worker_loop_stop(g_workers[i]);
+    pthread_mutex_unlock(&g_workers_mutex);
+
+    if (g_maint && g_maint->timer_id)
+        loop_timer_cancel(loop, g_maint->timer_id);
+    if (watcher_timer) loop_timer_cancel(loop, watcher_timer);
+    if (supervisor_timer) loop_timer_cancel(loop, supervisor_timer);
+
+    loop_destroy(loop);
+    if (g_maint) {
+        free(g_maint);
+        g_maint = NULL;
+    }
+    g_active_loop = NULL;
+
     /* Detached tunnel threads may still be winding down; clear the global
      * pointer under the lock before main frees the pool. */
     detach_proxy_pool();
+    log_info("Daemon stopped");
     return 0;
 }

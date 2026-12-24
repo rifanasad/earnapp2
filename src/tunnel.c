@@ -141,7 +141,7 @@ static void sbuf_consume(sbuf_t *b, size_t n) {
 
 typedef struct {
     int vfd;
-    int sock;
+    eapp_stream_t *stream;
     int dead;
     int is_udp;
     int use_ack;
@@ -195,7 +195,7 @@ typedef struct mail_item {
     int use_ack;
     uint64_t advertised_win_size;
     int is_udp;
-    int sock;
+    eapp_stream_t *stream;
     char resolved_ip[64];
     int port;
     char local_addr[TUN_LOCAL_ADDR_MAX];
@@ -459,10 +459,10 @@ done:
 }
 
 static void stream_free(tun_stream_t *s) {
-    if (s->sock >= 0) close(s->sock);
+    if (s->stream) eapp_stream_destroy(s->stream);
     sbuf_reset(&s->in);
     sbuf_reset(&s->out);
-    s->sock = -1;
+    s->stream = NULL;
 }
 
 static void stream_remove_idx(tun_t *a, int idx, int notify_peer) {
@@ -477,7 +477,6 @@ static void stream_remove_idx(tun_t *a, int idx, int notify_peer) {
         a->streams[j] = a->streams[j + 1];
     a->nstreams--;
     memset(&a->streams[a->nstreams], 0, sizeof(tun_stream_t));
-    a->streams[a->nstreams].sock = -1;
 }
 
 static void split_stream_remove(tun_t *a, int idx) {
@@ -522,7 +521,7 @@ static void reap_dead_streams(tun_t *a) {
 
 static void mail_free(mail_item_t *m) {
     if (!m) return;
-    if (m->kind == MAIL_OPENED && m->sock >= 0) close(m->sock);
+    if (m->kind == MAIL_OPENED && m->stream) eapp_stream_destroy(m->stream);
     free(m->dns_json);
     free(m);
 }
@@ -702,6 +701,8 @@ typedef struct {
     proxy_type_t ptype;
     char phost[EAPP_MAX_HOSTNAME];
     uint16_t pport;
+    char puser[128];
+    char ppass[128];
 } open_req_t;
 
 static void tl_add(tl_point_t *tl, int *count, tl_kind_t kind, uint64_t ts) {
@@ -845,7 +846,7 @@ static void *tun_opener_thread(void *arg) {
     tl_point_t tl[TUN_MAX_TIMELINE];
     int tl_count = 0;
     char errmsg[160] = {0};
-    int sock = -1;
+    eapp_stream_t *stream = NULL;
     char ipstr[64] = {0};
 
     tl_add(tl, &tl_count, TL_INIT, time_ms());
@@ -949,49 +950,49 @@ static void *tun_opener_thread(void *arg) {
     if (req->is_udp) {
         /* UDP streams are always direct: proxies carry TCP only (reference
          * behaviour). */
-        sock = connect_udp_addr((struct sockaddr *)&target, target_len,
-                                req->has_local_addr ? req->local_addr : NULL,
-                                errmsg, sizeof(errmsg));
-        if (sock < 0) goto fail;
+        int fd = connect_udp_addr((struct sockaddr *)&target, target_len,
+                                  req->has_local_addr ? req->local_addr : NULL,
+                                  errmsg, sizeof(errmsg));
+        if (fd < 0) goto fail;
+        stream = eapp_stream_fd(fd);
+        if (!stream) {
+            snprintf(errmsg, sizeof(errmsg), "Connection failed: out of memory");
+            goto fail;
+        }
     } else if (req->direct) {
-        sock = connect_direct_addr((struct sockaddr *)&target, target_len,
-                                   req->has_local_addr ? req->local_addr : NULL,
-                                   TUN_CONNECT_TIMEOUT_S, errmsg, sizeof(errmsg));
-        if (sock < 0) goto fail;
+        int fd = connect_direct_addr((struct sockaddr *)&target, target_len,
+                                     req->has_local_addr ? req->local_addr : NULL,
+                                     TUN_CONNECT_TIMEOUT_S, errmsg, sizeof(errmsg));
+        if (fd < 0) goto fail;
+        stream = eapp_stream_fd(fd);
+        if (!stream) {
+            snprintf(errmsg, sizeof(errmsg), "Connection failed: out of memory");
+            goto fail;
+        }
     } else {
         if (!req->phost[0]) {
             snprintf(errmsg, sizeof(errmsg), "Connection failed: no proxy");
             goto fail;
         }
-        sock = tcp_connect_host(req->phost, req->pport, TUN_CONNECT_TIMEOUT_S);
-        if (sock < 0) {
-            snprintf(errmsg, sizeof(errmsg), "Connection failed: proxy connect");
-            goto fail;
-        }
-        int ok = (req->ptype == PROXY_SOCKS5)
-               ? socks5_handshake(sock, ipstr, req->port, TUN_CONNECT_TIMEOUT_S)
-               : http_connect_handshake(sock, ipstr, req->port, TUN_CONNECT_TIMEOUT_S);
-        if (!ok) {
-            close(sock);
-            sock = -1;
-            snprintf(errmsg, sizeof(errmsg), "Connection failed: proxy handshake");
-            goto fail;
-        }
-        int flags = fcntl(sock, F_GETFL, 0);
-        if (flags < 0 || fcntl(sock, F_SETFL, flags | O_NONBLOCK) < 0) {
-            close(sock);
-            sock = -1;
-            snprintf(errmsg, sizeof(errmsg), "Connection failed: fcntl error");
-            goto fail;
-        }
-        int one = 1;
-        setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        /* ipstr is already resolved and SSRF-checked above; passing the IP
+         * literal to every dialect keeps remote-DNS proxies from bypassing
+         * the tunnel's loopback/RFC1918/reserved-address block. */
+        proxy_route_t route = {
+            .type = req->ptype,
+            .host = req->phost,
+            .port = req->pport,
+            .user = req->puser[0] ? req->puser : NULL,
+            .pass = req->ppass[0] ? req->ppass : NULL,
+        };
+        stream = proxy_stream_dial(&route, ipstr, req->port,
+                                   TUN_CONNECT_TIMEOUT_S, errmsg,
+                                   sizeof(errmsg));
+        if (!stream) goto fail;
     }
     tl_add(tl, &tl_count, TL_CONNECT, time_ms());
 
     mail_item_t *m = calloc(1, sizeof(*m));
     if (!m) {
-        close(sock);
         snprintf(errmsg, sizeof(errmsg), "Connection failed: out of memory");
         goto fail;
     }
@@ -1004,7 +1005,8 @@ static void *tun_opener_thread(void *arg) {
     m->use_ack = req->use_ack;
     m->advertised_win_size = req->advertised_win_size;
     m->is_udp = req->is_udp;
-    m->sock = sock;
+    m->stream = stream;
+    stream = NULL; /* ownership transferred to mail item */
     snprintf(m->resolved_ip, sizeof(m->resolved_ip), "%s", ipstr);
     m->port = req->port;
     if (req->has_local_addr) {
@@ -1019,7 +1021,7 @@ static void *tun_opener_thread(void *arg) {
 fail_dns:
     snprintf(errmsg, sizeof(errmsg), "DNS failed");
 fail:
-    if (sock >= 0) close(sock);
+    if (stream) eapp_stream_destroy(stream);
     mail_item_t *f = calloc(1, sizeof(*f));
     if (f) {
         f->kind = MAIL_OPEN_FAILED;
@@ -1338,17 +1340,14 @@ static void flush_stream_writes(tun_t *a, int idx) {
             const unsigned char *p = s->in.data + s->in.off;
             size_t need = 2u + (((size_t)p[0] << 8) | (size_t)p[1]);
             if (sbuf_pending(&s->in) < need) break;
-            ssize_t n = send(s->sock, (const char *)(p + 2), need - 2,
-                             MSG_NOSIGNAL);
-            if (n >= 0) {
+            ssize_t n = eapp_stream_send(s->stream, p + 2, need - 2);
+            if (n > 0) {
                 sbuf_consume(&s->in, need);
                 uint64_t now = time_ms();
                 s->last_activity_ms = now;
                 __atomic_store_n(&a->w->last_activity_ms, now, __ATOMIC_RELAXED);
                 s->downloaded += need - 2;
-            } else if (errno == EINTR) {
-                continue;
-            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            } else if (n == 0) {
                 blocked = 1;
                 break;
             } else {
@@ -1362,8 +1361,8 @@ static void flush_stream_writes(tun_t *a, int idx) {
         return;
     }
     while (sbuf_pending(&s->in) > 0) {
-        ssize_t n = send(s->sock, s->in.data + s->in.off,
-                         sbuf_pending(&s->in), MSG_NOSIGNAL);
+        ssize_t n = eapp_stream_send(s->stream, s->in.data + s->in.off,
+                                     sbuf_pending(&s->in));
         if (n > 0) {
             size_t un = (size_t)n;
             sbuf_consume(&s->in, un);
@@ -1374,10 +1373,8 @@ static void flush_stream_writes(tun_t *a, int idx) {
             s->up_bytes += un;
             if (first_up) stream_push_timeline(a, s, TL_UP_1B, now);
             s->downloaded += un;
-        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        } else if (n == 0) {
             break;
-        } else if (n < 0 && errno == EINTR) {
-            continue;
         } else {
             s->dead = 1;
             break;
@@ -1399,8 +1396,8 @@ static void read_stream_udp(tun_t *a, int idx) {
         if (s->dead) break;
         size_t pend = sbuf_pending(&s->out);
         if (pend + 2u + TUN_UDP_MAX_DGRAM > TUN_STREAM_BUF_CAP) break;
-        ssize_t n = recv(s->sock, buf, sizeof(buf), 0);
-        if (n >= 0) {
+        ssize_t n = eapp_stream_recv(s->stream, buf, sizeof(buf));
+        if (n > 0) {
             size_t un = (size_t)n;
             uint64_t now = time_ms();
             s->last_activity_ms = now;
@@ -1422,9 +1419,7 @@ static void read_stream_udp(tun_t *a, int idx) {
             }
             flush_stream_peer(a, idx);
             if (s->dead) break;
-        } else if (errno == EINTR) {
-            continue;
-        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        } else if (n == 0) {
             break;
         } else {
             s->dead = 1;
@@ -1441,13 +1436,13 @@ static void read_stream_socket(tun_t *a, int idx) {
         return;
     }
     unsigned char tmp[TUN_READ_BUF];
-    for (int iter = 0; iter < 4; iter++) {
+    for (int iter = 0; iter < 16; iter++) {
         size_t pend = sbuf_pending(&s->out);
         if (pend >= TUN_STREAM_BUF_CAP) break;
         size_t room = TUN_STREAM_BUF_CAP - pend;
         size_t want = sizeof(tmp);
         if (want > room) want = room; /* backpressure, never overflow cap */
-        ssize_t n = recv(s->sock, tmp, want, 0);
+        ssize_t n = eapp_stream_recv(s->stream, tmp, want);
         if (n > 0) {
             size_t un = (size_t)n;
             uint64_t now = time_ms();
@@ -1465,13 +1460,7 @@ static void read_stream_socket(tun_t *a, int idx) {
             }
             flush_stream_peer(a, idx);
             if (s->dead) break;
-            if (un < want) break;
         } else if (n == 0) {
-            s->dead = 1;
-            break;
-        } else if (errno == EINTR) {
-            continue;
-        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
             break;
         } else {
             s->dead = 1;
@@ -1709,6 +1698,8 @@ static void handle_tun(tun_t *a, int is_call, long long cookie, json_value_t *ms
     req->ptype = a->w->proxy_type;
     snprintf(req->phost, sizeof(req->phost), "%s", a->w->proxy_host);
     req->pport = a->w->proxy_port;
+    snprintf(req->puser, sizeof(req->puser), "%s", a->w->proxy_user);
+    snprintf(req->ppass, sizeof(req->ppass), "%s", a->w->proxy_pass);
     pthread_mutex_unlock(&a->w->conn_lock);
 
     tun_opening_t *op = opening_add(a, requested_vfd, use_ack, advertised_win);
@@ -1864,11 +1855,13 @@ static void process_mail_opened(tun_t *a, mail_item_t *m) {
 
     tun_stream_t *s = &a->streams[a->nstreams];
     memset(s, 0, sizeof(*s));
-    s->sock = -1;
-    int flags = fcntl(m->sock, F_GETFL, 0);
-    if (flags >= 0) fcntl(m->sock, F_SETFL, flags | O_NONBLOCK);
-    s->sock = m->sock;
-    m->sock = -1; /* ownership transferred */
+    s->stream = m->stream;
+    m->stream = NULL; /* ownership transferred */
+    int sfd = eapp_stream_fd_of(s->stream);
+    if (sfd >= 0) {
+        int flags = fcntl(sfd, F_GETFL, 0);
+        if (flags >= 0) fcntl(sfd, F_SETFL, flags | O_NONBLOCK);
+    }
     s->vfd = vfd;
     s->is_udp = m->is_udp;
     s->use_ack = use_ack;
@@ -2026,6 +2019,9 @@ static void *tun_thread(void *arg) {
     char phost[EAPP_MAX_HOSTNAME];
     snprintf(phost, sizeof(phost), "%s", w->proxy_host);
     uint16_t pport = w->proxy_port;
+    char puser[128], ppass[128];
+    snprintf(puser, sizeof(puser), "%s", w->proxy_user);
+    snprintf(ppass, sizeof(ppass), "%s", w->proxy_pass);
     pthread_mutex_unlock(&w->conn_lock);
 
     int pfd[2];
@@ -2041,40 +2037,26 @@ static void *tun_thread(void *arg) {
     a->wake_rd = pfd[0];
     a->wake_wr = pfd[1];
 
-    int sock = -1;
-    if (direct) {
-        sock = tcp_connect_host(job->host, (uint16_t)job->port, TUN_CONNECT_TIMEOUT_S);
-    } else {
-        if (!phost[0]) {
-            log_warn("Worker %s: agent tunnel skipped: no proxy", w->uuid);
-        } else {
-            sock = tcp_connect_host(phost, pport, TUN_CONNECT_TIMEOUT_S);
-            if (sock >= 0) {
-                int ok = (ptype == PROXY_SOCKS5)
-                       ? socks5_handshake(sock, job->host, (uint16_t)job->port,
-                                          TUN_CONNECT_TIMEOUT_S)
-                       : http_connect_handshake(sock, job->host,
-                                                (uint16_t)job->port,
-                                                TUN_CONNECT_TIMEOUT_S);
-                if (!ok) { close(sock); sock = -1; }
-            }
-        }
-    }
     const char *sni = job->sni[0] ? job->sni : job->host;
-    if (sock >= 0) {
+    if (!direct && !phost[0])
+        log_warn("Worker %s: agent tunnel skipped: no proxy", w->uuid);
+    else {
         a->ctx = tls_ctx_create(1, 1);
-        if (!a->ctx) {
-            close(sock);
-            sock = -1;
-        }
-    }
-    if (sock >= 0) {
-        int owned = sock;
-        sock = -1;
-        a->conn = tls_attach_socket(a->ctx, owned, sni, TUN_CONNECT_TIMEOUT_S);
-        if (!a->conn) {
-            tls_ctx_free(a->ctx);
-            a->ctx = NULL;
+        if (a->ctx) {
+            proxy_route_t route = {
+                .type = ptype,
+                .host = phost,
+                .port = pport,
+                .user = puser[0] ? puser : NULL,
+                .pass = ppass[0] ? ppass : NULL,
+            };
+            a->conn = proxy_tls_dial(a->ctx, direct ? NULL : &route,
+                                     job->host, sni, (uint16_t)job->port,
+                                     TUN_CONNECT_TIMEOUT_S);
+            if (!a->conn) {
+                tls_ctx_free(a->ctx);
+                a->ctx = NULL;
+            }
         }
     }
     if (a->conn && !ws_handshake(a->conn, job->host, "/", "", "")) {
@@ -2085,7 +2067,6 @@ static void *tun_thread(void *arg) {
         a->ctx = NULL;
     }
     if (!a->conn) {
-        if (sock >= 0) close(sock);
         tun_account_failure(w, direct);
         log_warn("Worker %s: agent tunnel to %s:%d failed", w->uuid,
                  job->host, job->port);
@@ -2106,6 +2087,20 @@ static void *tun_thread(void *arg) {
             if (ws_drain_frames(a) != 0) { running = 0; break; }
         }
         reap_dead_streams(a);
+        /* TLS-backed proxy streams can retain decoded bytes in OpenSSL's
+         * buffer with no new socket event; drain them before sleeping. */
+        for (int i = 0; i < a->nstreams; i++) {
+            tun_stream_t *s = &a->streams[i];
+            if (s->dead || !s->stream || !eapp_stream_has_pending(s->stream))
+                continue;
+            size_t outp = sbuf_pending(&s->out);
+            if (s->is_udp) {
+                if (outp + 2u + TUN_UDP_MAX_DGRAM <= TUN_STREAM_BUF_CAP)
+                    read_stream_socket(a, i);
+            } else if (outp < TUN_STREAM_BUF_CAP) {
+                read_stream_socket(a, i);
+            }
+        }
 
         struct pollfd pfds[2 + TUN_MAX_STREAMS];
         int tags[2 + TUN_MAX_STREAMS];
@@ -2114,11 +2109,14 @@ static void *tun_thread(void *arg) {
         pfds[nf].events = POLLIN;
         pfds[nf].revents = 0;
         tags[nf++] = -1;
-        if (a->conn && a->conn->sock >= 0) {
-            pfds[nf].fd = a->conn->sock;
-            pfds[nf].events = POLLIN;
-            pfds[nf].revents = 0;
-            tags[nf++] = -2;
+        if (a->conn) {
+            int cfd = tls_poll_fd(a->conn);
+            if (cfd >= 0) {
+                pfds[nf].fd = cfd;
+                pfds[nf].events = POLLIN;
+                pfds[nf].revents = 0;
+                tags[nf++] = -2;
+            }
         }
         for (int i = 0; i < a->nstreams && nf < (nfds_t)(2 + TUN_MAX_STREAMS); i++) {
             tun_stream_t *s = &a->streams[i];
@@ -2138,8 +2136,9 @@ static void *tun_thread(void *arg) {
                 if (outp < TUN_STREAM_BUF_CAP) ev |= POLLIN;
                 if (sbuf_pending(&s->in) > 0) ev |= POLLOUT;
             }
-            if (!ev) continue;
-            pfds[nf].fd = s->sock;
+            int sfd = eapp_stream_fd_of(s->stream);
+            if (!ev || sfd < 0) continue;
+            pfds[nf].fd = sfd;
             pfds[nf].events = ev;
             pfds[nf].revents = 0;
             tags[nf++] = s->vfd;

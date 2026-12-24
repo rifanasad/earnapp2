@@ -279,7 +279,7 @@ int ws_recv_frame(tls_conn_t *conn, int *opcode, buf_t *payload, int timeout_s) 
         }
 
         log_debug("WS fd=%d hdr=%02x %02x op=0x%x len=%llu masked=%d",
-                  conn->sock, hdr[0], hdr[1], op, (unsigned long long)len, masked);
+                  tls_poll_fd(conn), hdr[0], hdr[1], op, (unsigned long long)len, masked);
 
         if (is_control) {
             buf_t ctrl;
@@ -406,10 +406,349 @@ int tls_read_full(tls_conn_t *conn, void *buf, size_t len, int timeout_s) {
         pending_spins = 0;
         if (now >= deadline) return total > 0 ? -1 : -2;
         uint64_t remain = deadline - now;
-        struct pollfd pfd = { .fd = conn->sock, .events = POLLIN };
+        struct pollfd pfd = { .fd = tls_poll_fd(conn), .events = POLLIN };
         int pr = poll(&pfd, 1, remain > 250 ? 250 : (int)remain);
         if (pr == 0) continue;  /* slice or deadline: loop re-checks both */
         if (pr < 0 && errno != EINTR) return -1;
     }
     return (int)total;
+}
+
+/* ===== Async (event-loop) WebSocket helpers =====
+ * The incremental parser buffers arbitrary chunks, consumes complete frames
+ * as they arrive, validates headers/opcodes/limits with the same rules as
+ * ws_recv_frame, reassembles fragmented data messages and surfaces control
+ * frames (ping/pong/close) in arrival order. The caller owns the returned
+ * payload and decides when to queue a pong/frame. */
+
+typedef struct ws_ready_frame {
+    int opcode;
+    buf_t payload;
+    struct ws_ready_frame *next;
+} ws_ready_frame_t;
+
+struct ws_parser {
+    buf_t in;
+    buf_t msg;
+    int msg_opcode;
+    ws_ready_frame_t *head;
+    ws_ready_frame_t *tail;
+    int error;
+};
+
+ws_parser_t *ws_parser_new(void) {
+    ws_parser_t *p = calloc(1, sizeof(*p));
+    if (!p) return NULL;
+    if (buf_init(&p->in, 1024) != 0) {
+        free(p);
+        return NULL;
+    }
+    /* msg starts unallocated; buf_append initializes it on demand. */
+    return p;
+}
+
+void ws_parser_free(ws_parser_t *p) {
+    if (!p) return;
+    buf_free(&p->in);
+    buf_free(&p->msg);
+    ws_ready_frame_t *f = p->head;
+    while (f) {
+        ws_ready_frame_t *next = f->next;
+        buf_free(&f->payload);
+        free(f);
+        f = next;
+    }
+    free(p);
+}
+
+static int ws_ready_push(ws_parser_t *p, int opcode, buf_t *payload) {
+    ws_ready_frame_t *f = malloc(sizeof(*f));
+    if (!f) return -1;
+    f->opcode = opcode;
+    f->payload = *payload;
+    memset(payload, 0, sizeof(*payload));
+    f->next = NULL;
+    if (p->tail) p->tail->next = f;
+    else p->head = f;
+    p->tail = f;
+    return 0;
+}
+
+static int ws_append_payload(buf_t *dst, const unsigned char *src, size_t len,
+                             int masked, const unsigned char mask[4]) {
+    if (len == 0) return 0; /* keep dst as-is (possibly unallocated) */
+    if (!masked) return buf_append(dst, src, len);
+    unsigned char chunk[4096];
+    size_t off = 0;
+    while (off < len) {
+        size_t n = len - off;
+        if (n > sizeof(chunk)) n = sizeof(chunk);
+        for (size_t i = 0; i < n; i++)
+            chunk[i] = src[off + i] ^ mask[(off + i) & 3];
+        if (buf_append(dst, chunk, n) != 0) return -1;
+        off += n;
+    }
+    return 0;
+}
+
+static int ws_parser_parse_available(ws_parser_t *p) {
+    for (;;) {
+        size_t avail = p->in.len;
+        if (avail < 2) return 0;
+        const unsigned char *b = (const unsigned char *)p->in.data;
+        unsigned char b0 = b[0], b1 = b[1];
+        if (b0 & 0x70) return -1;  /* RSV bits must be zero */
+        int fin = (b0 & 0x80) != 0;
+        int op = b0 & 0x0F;
+        if (op != 0x0 && op != 0x1 && op != 0x2 && op != 0x8 &&
+            op != 0x9 && op != 0xA)
+            return -1;
+        int masked = (b1 & 0x80) != 0;
+        uint64_t len = b1 & 0x7F;
+        size_t pos = 2;
+        if (len == 126) {
+            if (avail < pos + 2) return 0;
+            len = ((uint64_t)b[pos] << 8) | b[pos + 1];
+            pos += 2;
+        } else if (len == 127) {
+            if (avail < pos + 8) return 0;
+            len = 0;
+            for (int i = 0; i < 8; i++) len = (len << 8) | b[pos + i];
+            pos += 8;
+            if (len & (1ULL << 63)) return -1;
+        }
+        int is_control = (op & 0x8) != 0;
+        if (is_control) {
+            if (!fin || len > 125) return -1;
+        } else {
+            if (len > WS_MAX_MESSAGE) return -1;
+            if (op == 0x0) {
+                if (p->msg_opcode == 0) return -1;
+            } else {
+                if (p->msg_opcode != 0) return -1;
+            }
+            if ((uint64_t)p->msg.len + len > WS_MAX_MESSAGE) return -1;
+        }
+        if (masked) {
+            if (avail < pos + 4) return 0;
+        }
+        size_t mask_pos = pos; /* if masked, 4 bytes at [mask_pos, mask_pos+4) */
+        if (masked) pos += 4;
+        if (len > (uint64_t)SIZE_MAX - pos) return -1;
+        size_t total = pos + (size_t)len;
+        if (avail < total) return 0;
+
+        const unsigned char *payload = b + pos;
+        const unsigned char *mask = masked ? b + mask_pos : NULL;
+
+        int rc = 0;
+        if (is_control) {
+            buf_t pl;
+            memset(&pl, 0, sizeof(pl));
+            if (ws_append_payload(&pl, payload, (size_t)len, masked, mask) != 0) {
+                buf_free(&pl);
+                return -1;
+            }
+            rc = ws_ready_push(p, op, &pl);
+            if (rc != 0) { buf_free(&pl); return -1; }
+        } else {
+            if (op != 0x0) p->msg_opcode = op;
+            if (ws_append_payload(&p->msg, payload, (size_t)len, masked, mask) != 0)
+                return -1;
+            if (fin) {
+                rc = ws_ready_push(p, p->msg_opcode, &p->msg);
+                if (rc != 0) return -1;
+                p->msg_opcode = 0;
+            }
+        }
+
+        size_t remain = avail - total;
+        if (remain > 0) memmove(p->in.data, p->in.data + total, remain);
+        p->in.len = remain;
+        if (p->in.data) p->in.data[remain] = '\0';
+    }
+}
+
+int ws_parser_feed(ws_parser_t *p, const void *data, size_t len) {
+    if (!p) return -1;
+    if (p->error) return -1;
+    if (len > 0 && !data) return -1;
+    if (len > 0) {
+        if (buf_append(&p->in, data, len) != 0) {
+            p->error = 1;
+            return -1;
+        }
+    }
+    if (ws_parser_parse_available(p) != 0) {
+        p->error = 1;
+        return -1;
+    }
+    return 0;
+}
+
+int ws_parser_next(ws_parser_t *p, int *opcode, buf_t *payload) {
+    if (!p || !opcode || !payload) return -1;
+    if (p->error) return -1;
+    ws_ready_frame_t *f = p->head;
+    if (!f) return 0;
+    p->head = f->next;
+    if (!p->head) p->tail = NULL;
+    buf_free(payload);
+    *payload = f->payload;
+    *opcode = f->opcode;
+    free(f);
+    return 1;
+}
+
+int ws_encode_frame(int opcode, const void *data, size_t len, buf_t *out) {
+    if (!out) return -1;
+    if (data == NULL && len > 0) return -1;
+    if (opcode != 0x1 && opcode != 0x2 && opcode != 0x8 &&
+        opcode != 0x9 && opcode != 0xA)
+        return -1;
+    if (len > WS_MAX_MESSAGE) return -1;
+
+    unsigned char header[14];
+    size_t hlen = 0;
+    header[hlen++] = (unsigned char)(0x80 | (opcode & 0x0F));
+    if (len < 126) {
+        header[hlen++] = (unsigned char)(0x80 | len);
+    } else if (len <= 0xFFFF) {
+        header[hlen++] = 0x80 | 126;
+        header[hlen++] = (unsigned char)((len >> 8) & 0xFF);
+        header[hlen++] = (unsigned char)(len & 0xFF);
+    } else {
+        header[hlen++] = 0x80 | 127;
+        uint64_t l = (uint64_t)len;
+        for (int i = 7; i >= 0; i--)
+            header[hlen++] = (unsigned char)((l >> (i * 8)) & 0xFF);
+    }
+    unsigned char mask[4];
+    if (RAND_bytes(mask, 4) != 1) return -1;
+
+    buf_t frame;
+    memset(&frame, 0, sizeof(frame));
+    if (buf_init(&frame, len + hlen + 4) != 0) return -1;
+    int failed = 0;
+    if (buf_append(&frame, header, hlen) != 0 ||
+        buf_append(&frame, mask, 4) != 0)
+        failed = 1;
+    if (!failed && len > 0) {
+        const unsigned char *src = (const unsigned char *)data;
+        unsigned char chunk[4096];
+        size_t off = 0;
+        while (off < len) {
+            size_t n = len - off;
+            if (n > sizeof(chunk)) n = sizeof(chunk);
+            for (size_t i = 0; i < n; i++)
+                chunk[i] = src[off + i] ^ mask[(off + i) & 3];
+            if (buf_append(&frame, chunk, n) != 0) { failed = 1; break; }
+            off += n;
+        }
+    }
+    if (!failed) {
+        if (buf_append(out, frame.data, frame.len) != 0) failed = 1;
+    }
+    buf_free(&frame);
+    return failed ? -1 : 0;
+}
+
+int ws_build_upgrade(const char *host, const char *path, const char *origin,
+                     const char *subprotocol, buf_t *req,
+                     char expected_accept[32]) {
+    if (!host || !host[0] || !path || !req || !expected_accept) return -1;
+
+    unsigned char key_bytes[16];
+    if (RAND_bytes(key_bytes, 16) != 1) return -1;
+    char key[32] = {0};
+    EVP_EncodeBlock((unsigned char *)key, key_bytes, 16);
+
+    const char *ws_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    unsigned char combined[64];
+    size_t key_len = strlen(key);
+    size_t guid_len = strlen(ws_guid);
+    memcpy(combined, key, key_len);
+    memcpy(combined + key_len, ws_guid, guid_len);
+    unsigned char sha1_hash[SHA_DIGEST_LENGTH];
+    SHA1(combined, key_len + guid_len, sha1_hash);
+    memset(expected_accept, 0, 32);
+    EVP_EncodeBlock((unsigned char *)expected_accept, sha1_hash, SHA_DIGEST_LENGTH);
+
+    buf_t tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    if (buf_init(&tmp, 512) != 0) return -1;
+    int ok = (buf_append_str(&tmp, "GET ") == 0 &&
+              buf_append_str(&tmp, path) == 0 &&
+              buf_append_str(&tmp, " HTTP/1.1\r\nHost: ") == 0 &&
+              buf_append_str(&tmp, host) == 0 &&
+              buf_append_str(&tmp, "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                                   "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ") == 0 &&
+              buf_append_str(&tmp, key) == 0);
+    if (ok && subprotocol && subprotocol[0]) {
+        ok = (buf_append_str(&tmp, "\r\nSec-WebSocket-Protocol: ") == 0 &&
+              buf_append_str(&tmp, subprotocol) == 0);
+    }
+    if (ok && origin && origin[0]) {
+        ok = (buf_append_str(&tmp, "\r\nOrigin: ") == 0 &&
+              buf_append_str(&tmp, origin) == 0);
+    }
+    if (ok) {
+        ok = (buf_append_str(&tmp, "\r\nUser-Agent: ") == 0 &&
+              buf_append_str(&tmp, EAPP_UA) == 0 &&
+              buf_append_str(&tmp, "\r\n\r\n") == 0);
+    }
+    if (!ok) {
+        buf_free(&tmp);
+        return -1;
+    }
+    buf_free(req);
+    *req = tmp;
+    return 0;
+}
+
+int ws_validate_upgrade_response(const char *resp, size_t len,
+                                 const char *expected_accept,
+                                 size_t *header_end) {
+    if (!resp || len < 4 || !expected_accept || !expected_accept[0]) return 0;
+    char *marker = memmem(resp, len, "\r\n\r\n", 4);
+    if (!marker) return 0;
+    size_t hend = (size_t)(marker - resp) + 4;
+    if (hend > len) return 0;
+
+    /* Status line: HTTP/1.x 101 (followed by end-of-line or SP). */
+    char *line_end = memmem(resp, hend, "\r\n", 2);
+    if (!line_end) return 0;
+    if ((size_t)(line_end - resp) < 8) return 0;
+    if (strncmp(resp, "HTTP/", 5) != 0) return 0;
+    char *sp = memchr(resp, ' ', (size_t)(line_end - resp));
+    if (!sp) return 0;
+    if ((size_t)(line_end - sp) < 4) return 0;
+    if (strncmp(sp + 1, "101", 3) != 0) return 0;
+    if (sp + 4 < line_end && sp[4] != ' ' && sp[4] != '\t') return 0;
+
+    /* Header lines lie between the status line and the final blank line.
+     * The CRLFCRLF marker's first CRLF terminates the last header line. */
+    const char *p = line_end + 2;
+    const char *limit = resp + (size_t)(marker - resp) + 2;
+    int accept_ok = 0;
+    while (p < limit) {
+        const char *nl = memmem(p, (size_t)(limit - p), "\r\n", 2);
+        if (!nl) break;
+        if ((size_t)(nl - p) >= 21 &&
+            strncasecmp(p, "Sec-WebSocket-Accept:", 21) == 0) {
+            const char *v = p + 21;
+            const char *vend = nl;
+            while (v < vend && (*v == ' ' || *v == '\t')) v++;
+            while (vend > v && (vend[-1] == ' ' || vend[-1] == '\t')) vend--;
+            size_t need = strlen(expected_accept);
+            if ((size_t)(vend - v) == need &&
+                memcmp(v, expected_accept, need) == 0)
+                accept_ok = 1;
+            break; /* first header occurrence decides, like ws_handshake */
+        }
+        p = nl + 2;
+    }
+    if (!accept_ok) return 0;
+    if (header_end) *header_end = hend;
+    return 1;
 }

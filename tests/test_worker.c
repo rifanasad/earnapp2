@@ -196,6 +196,311 @@ static int has_all(const char *frame, const char *a, const char *b, const char *
     return 1;
 }
 
+static pthread_mutex_t g_spawn_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_spawn_seen[8][EAPP_MAX_UUID];
+static int g_spawn_count = 0;
+
+static void test_spawn_hook(const char *uuid) {
+    pthread_mutex_lock(&g_spawn_mu);
+    if (g_spawn_count < 8)
+        snprintf(g_spawn_seen[g_spawn_count], EAPP_MAX_UUID, "%s", uuid);
+    g_spawn_count++;
+    pthread_mutex_unlock(&g_spawn_mu);
+}
+
+/* Live node pickup: registry watcher calls workers_reconcile_registry_path
+ * while the daemon runs. Simulate a -n process promoting another node into
+ * nodes.txt (load/add/atomic save) and verify only the new uuid spawns. */
+static void test_worker_registry_reconcile(void) {
+    const char *path = "tests/tmp_worker_registry.txt";
+    unlink(path);
+    pthread_mutex_lock(&g_spawn_mu);
+    g_spawn_count = 0;
+    memset(g_spawn_seen, 0, sizeof(g_spawn_seen));
+    pthread_mutex_unlock(&g_spawn_mu);
+    workers_set_spawn_test_hook(test_spawn_hook);
+
+    CHECK(workers_reconcile_registry_path(path) == 0 && g_spawn_count == 0,
+          "missing registry starts no workers");
+    CHECK(workers_reconcile_registry_path(NULL) == 0 &&
+          workers_reconcile_registry_path("") == 0,
+          "reconcile rejects NULL/empty path without spawning");
+
+    FILE *f = fopen(path, "w");
+    CHECK(f != NULL, "write initial registry fixture");
+    if (f) {
+        fputs("uuid-live-a\nuuid-live-b\nuuid-live-a\n", f);
+        fclose(f);
+    }
+    int added = workers_reconcile_registry_path(path);
+    CHECK(added == 2 && g_spawn_count == 2,
+          "reconcile starts one worker per active node (added=%d hook=%d)",
+          added, g_spawn_count);
+    CHECK(g_spawn_count == 2 &&
+          strcmp(g_spawn_seen[0], "uuid-live-a") == 0 &&
+          strcmp(g_spawn_seen[1], "uuid-live-b") == 0,
+          "reconcile reports initial uuids once");
+    CHECK(workers_reconcile_registry_path(path) == 0 && g_spawn_count == 2,
+          "reconcile does not restart known workers");
+
+    node_registry_t reg = {0};
+    CHECK(registry_load(path, &reg) == 0 && reg.count == 2,
+          "registry fixture reloads two nodes");
+    CHECK(registry_add(&reg, "uuid-live-c") == 0, "add promoted node to registry");
+    CHECK(registry_save(path, &reg) == 0, "atomically save promoted registry");
+    registry_free(&reg);
+
+    added = workers_reconcile_registry_path(path);
+    CHECK(added == 1 && g_spawn_count == 3,
+          "reconcile starts worker for promoted node (added=%d hook=%d)",
+          added, g_spawn_count);
+    CHECK(g_spawn_count == 3 && strcmp(g_spawn_seen[2], "uuid-live-c") == 0,
+          "reconcile reports only the new uuid");
+    CHECK(workers_reconcile_registry_path(path) == 0 && g_spawn_count == 3,
+          "reconcile is idempotent after live pickup");
+
+    workers_set_spawn_test_hook(NULL);
+    unlink(path);
+}
+
+/* ===== Event-loop control session integration =====
+ * Drives worker_loop_start/stop against the mock TLS WebSocket edge on the
+ * real epoll loop: async dial + verified TLS + WS upgrade, immediate
+ * heartbeat, async command replies, tunnel_redirect reconnect, and the
+ * decline cooldown timer. No per-node thread is involved. */
+
+typedef struct {
+    atomic_int port;
+    atomic_int accept_count;
+    int hs_ok;
+    int frame_count;
+    char frames[MAX_FRAMES][FRAME_CAP];
+    eapp_loop_t *loop; /* quit target once the scenario completes */
+} loop_scenario_t;
+
+/* Server-side unmasked text frame (client frames stay masked). */
+static int srv_send_text(SSL *ssl, int fd, const char *json) {
+    size_t len = strlen(json);
+    unsigned char hdr[10];
+    size_t hlen = 0;
+    hdr[hlen++] = 0x81; /* FIN + text */
+    if (len < 126) {
+        hdr[hlen++] = (unsigned char)len;
+    } else if (len <= 0xFFFF) {
+        hdr[hlen++] = 126;
+        hdr[hlen++] = (unsigned char)((len >> 8) & 0xFF);
+        hdr[hlen++] = (unsigned char)(len & 0xFF);
+    } else {
+        hdr[hlen++] = 127;
+        for (int i = 7; i >= 0; i--)
+            hdr[hlen++] = (unsigned char)((len >> (8 * i)) & 0xFF);
+    }
+    if (mock_write_all(fd, ssl, hdr, hlen) != 0) return -1;
+    return mock_write_all(fd, ssl, json, len);
+}
+
+static void loop_rec_frame(loop_scenario_t *sc, const unsigned char *payload,
+                           size_t plen) {
+    if (sc->frame_count < MAX_FRAMES) {
+        memcpy(sc->frames[sc->frame_count], payload, plen + 1);
+        sc->frame_count++;
+    }
+}
+
+/* Read one client text frame into the scenario log. Returns 1 on success. */
+static int loop_read_text(loop_scenario_t *sc, SSL *ssl, int fd) {
+    unsigned char payload[FRAME_CAP];
+    size_t plen = 0;
+    int op = 0;
+    if (srv_read_frame(ssl, &op, payload, sizeof(payload), &plen) != 0)
+        return 0;
+    if (op == 0x8) return 0;
+    if (op != 0x1) return 0;
+    loop_rec_frame(sc, payload, plen);
+    return 1;
+}
+
+static void loop_edge_handler(void *arg, int fd, SSL *ssl) {
+    loop_scenario_t *sc = (loop_scenario_t *)arg;
+    int n = atomic_fetch_add(&sc->accept_count, 1) + 1;
+
+    char req[4096];
+    int rn = mock_read_http_request(fd, ssl, req, sizeof(req));
+    if (rn <= 0) return;
+
+    int port = atomic_load(&sc->port);
+    char hosthdr[64];
+    snprintf(hosthdr, sizeof(hosthdr), "Host: 127.0.0.1:%d\r\n", port);
+    sc->hs_ok = strstr(req, "GET / HTTP/1.1\r\n") != NULL &&
+                strstr(req, hosthdr) != NULL &&
+                strstr(req, "Upgrade: websocket\r\n") != NULL &&
+                strstr(req, "Connection: Upgrade\r\n") != NULL &&
+                strstr(req, "Sec-WebSocket-Version: 13\r\n") != NULL &&
+                strstr(req, "Sec-WebSocket-Protocol: x-token\r\n") != NULL &&
+                strstr(req, "Origin: https://client.earnapp.com\r\n") != NULL &&
+                strstr(req, "Sec-WebSocket-Key: ") != NULL;
+    if (!sc->hs_ok) return;
+
+    const char *kp = strstr(req, "Sec-WebSocket-Key: ");
+    kp += strlen("Sec-WebSocket-Key: ");
+    const char *ke = strstr(kp, "\r\n");
+    if (!ke) { sc->hs_ok = 0; return; }
+    size_t klen = (size_t)(ke - kp);
+    if (klen == 0 || klen >= 64) { sc->hs_ok = 0; return; }
+    char key[64] = {0};
+    memcpy(key, kp, klen);
+
+    unsigned char combined[128];
+    const char *guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    size_t clen = klen + strlen(guid);
+    memcpy(combined, key, klen);
+    memcpy(combined + klen, guid, strlen(guid));
+    unsigned char sha[SHA_DIGEST_LENGTH];
+    SHA1(combined, clen, sha);
+    char accept[64] = {0};
+    EVP_EncodeBlock((unsigned char *)accept, sha, SHA_DIGEST_LENGTH);
+
+    char resp[512];
+    int rlen = snprintf(resp, sizeof(resp),
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Accept: %s\r\n\r\n", accept);
+    if (rlen <= 0 || rlen >= (int)sizeof(resp) ||
+        mock_write_all(fd, ssl, resp, (size_t)rlen) != 0) {
+        sc->hs_ok = 0;
+        return;
+    }
+
+    if (n == 1) {
+        /* First connection: heartbeat, cid_set, consent, tunnel_redirect. */
+        if (!loop_read_text(sc, ssl, fd)) return; /* immediate heartbeat */
+        srv_send_text(ssl, fd,
+            "{\"type\":\"ipc_call\",\"cmd\":\"cid_set\",\"cookie\":11,"
+            "\"msg\":{\"cid\":\"cid-loop\"}}");
+        if (!loop_read_text(sc, ssl, fd)) return; /* cid_set result */
+        srv_send_text(ssl, fd,
+            "{\"type\":\"ipc_call\",\"cmd\":\"consent\",\"cookie\":12,"
+            "\"msg\":{}}");
+        if (!loop_read_text(sc, ssl, fd)) return; /* consent result */
+        char redir[160];
+        snprintf(redir, sizeof(redir),
+            "{\"type\":\"ipc_call\",\"cmd\":\"tunnel_redirect\",\"cookie\":13,"
+            "\"msg\":{\"host\":\"127.0.0.1:%d\"}}", port);
+        srv_send_text(ssl, fd, redir);
+        if (!loop_read_text(sc, ssl, fd)) return; /* redirect ack */
+        /* The client tears down for the redirect; its read hits EOF. */
+        loop_read_text(sc, ssl, fd);
+        return;
+    }
+    if (n == 2) {
+        /* Redirected channel: heartbeat, then a decline with cooldown. */
+        if (!loop_read_text(sc, ssl, fd)) return;
+        srv_send_text(ssl, fd,
+            "{\"type\":\"ipc_post\",\"cmd\":\"tunnel_init_decline\","
+            "\"msg\":{\"ip\":\"198.51.100.7\",\"reason\":\"test\","
+            "\"cooldown_ms\":300}}");
+        loop_read_text(sc, ssl, fd); /* EOF after decline teardown */
+        return;
+    }
+    /* n >= 3: post-cooldown reconnect proves the decline timer fired. */
+    loop_read_text(sc, ssl, fd);
+    if (sc->loop) loop_quit(sc->loop);
+}
+
+static void loop_quit_cb(void *arg) {
+    eapp_loop_t *loop = (eapp_loop_t *)arg;
+    loop_quit(loop);
+}
+
+static void test_worker_loop_session(void) {
+    /* Self-contained CA setup: the sync session test above already unset
+     * SSL_CERT_FILE, so re-arm it for the async dialer's verified TLS. */
+    FILE *fp = fopen("tests/tmp_worker_loop_ca.pem", "w");
+    CHECK(fp != NULL, "write loop-test CA file");
+    if (!fp) return;
+    fputs(TEST_CERT_PEM, fp);
+    fclose(fp);
+    setenv("SSL_CERT_FILE", "tests/tmp_worker_loop_ca.pem", 1);
+
+    loop_scenario_t sc;
+    memset(&sc, 0, sizeof(sc));
+    atomic_init(&sc.port, 0);
+    atomic_init(&sc.accept_count, 0);
+
+    uint16_t port = 0;
+    mock_server_t *srv = mock_server_start(1, loop_edge_handler, &sc, &port);
+    CHECK(srv != NULL, "loop mock edge start");
+    if (!srv) return;
+    atomic_store(&sc.port, (int)port);
+
+    static worker_t w;
+    memset(&w, 0, sizeof(w));
+    snprintf(w.uuid, sizeof(w.uuid), "worker-loop-test");
+    w.direct = 1;
+    w.conn_fd = -1;
+    w.proxy_pool_idx = (size_t)-1;
+    w.worker_id = 0;
+    w.registered = 1; /* skip real registration HTTP in tests */
+    pthread_mutex_init(&w.conn_lock, NULL);
+    atomic_init(&w.tunnels, 0);
+    atomic_init(&w.active_streams, 0);
+    atomic_init(&w.tunnel_fails, 0);
+    snprintf(w.control_host, sizeof(w.control_host), "127.0.0.1");
+    w.control_port = port;
+
+    eapp_loop_t *loop = loop_create();
+    CHECK(loop != NULL, "loop create for worker session");
+    if (!loop) { mock_server_stop(srv); pthread_mutex_destroy(&w.conn_lock); return; }
+    sc.loop = loop;
+
+    CHECK(worker_loop_start(&w, loop) == 0, "worker_loop_start arms session");
+    /* Safety net: never let a stuck scenario hang the suite. */
+    loop_timer_once(loop, 15000, loop_quit_cb, loop);
+    loop_run(loop);
+
+    CHECK(strcmp(w.cid, "cid-loop") == 0,
+          "loop session processed cid_set (got '%s')", w.cid);
+    CHECK(atomic_load(&sc.accept_count) == 3,
+          "redirect + decline-cooldown reconnects happened (accepts=%d)",
+          atomic_load(&sc.accept_count));
+    CHECK(sc.hs_ok, "loop control WS upgrade headers verified");
+    CHECK(sc.frame_count >= 6,
+          "loop session sent heartbeat + command replies (frames=%d)",
+          sc.frame_count);
+    if (sc.frame_count >= 6) {
+        CHECK(has_all(sc.frames[0], "\"type\":\"ipc_post\"",
+                      "\"cmd\":\"status_send\"", NULL),
+              "frame0 immediate heartbeat over the loop");
+        CHECK(has_all(sc.frames[1], "\"cmd\":\"cid_set\"", "\"cookie\":11",
+                      NULL),
+              "frame1 cid_set result");
+        CHECK(has_all(sc.frames[2], "\"cmd\":\"consent\"", "\"cookie\":12",
+                      "\"consent\":true"),
+              "frame2 consent result");
+        CHECK(has_all(sc.frames[3], "\"cmd\":\"tunnel_redirect\"",
+                      "\"cookie\":13", "\"msg\":null"),
+              "frame3 redirect acknowledged");
+        CHECK(has_all(sc.frames[4], "\"cmd\":\"status_send\"", NULL, NULL),
+              "frame4 heartbeat on redirected channel");
+        CHECK(has_all(sc.frames[5], "\"cmd\":\"status_send\"", NULL, NULL),
+              "frame5 heartbeat after decline cooldown");
+    }
+    CHECK(w.cooldown_until_ms == 0,
+          "decline cooldown consumed by the session timer");
+
+    /* Tear down before stopping the mock so its handler thread unblocks. */
+    worker_loop_stop(&w);
+    CHECK(w.loop_session == NULL && w.ws_conn == NULL && w.tls_ctx == NULL &&
+              w.conn_fd == -1 && w.ws_async == 0,
+          "worker_loop_stop clears all session state");
+    loop_destroy(loop);
+    mock_server_stop(srv);
+    pthread_mutex_destroy(&w.conn_lock);
+    unsetenv("SSL_CERT_FILE");
+    unlink("tests/tmp_worker_loop_ca.pem");
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     unsetenv("EAPP_TLS_SPKI_PINS");
@@ -371,6 +676,9 @@ int main(void) {
     pthread_mutex_destroy(&w.conn_lock);
     unsetenv("SSL_CERT_FILE");
     unlink("tests/tmp_worker_ca.pem");
+
+    test_worker_registry_reconcile();
+    test_worker_loop_session();
 
     printf("worker tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

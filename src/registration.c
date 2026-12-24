@@ -14,11 +14,7 @@
 #include <arpa/inet.h>
 
 /* ===== Client-plane HTTP with automatic host fallback (see bottom) ===== */
-typedef struct {
-    proxy_type_t type;
-    const char *host;   /* NULL/empty = direct */
-    uint16_t port;
-} reg_route_t;
+typedef proxy_route_t reg_route_t;
 
 static int client_request(const char *method, const char *path,
                           const char *body, size_t body_len,
@@ -147,9 +143,9 @@ static int response_has_ok(const http_resp_t *resp) {
     return ok;
 }
 
-static int do_register(const char *uuid, proxy_type_t ptype, const char *phost, uint16_t pport, char *url_out, size_t url_len, int max_attempts) {
+static int do_register(const char *uuid, const reg_route_t *route,
+                       char *url_out, size_t url_len, int max_attempts) {
     if (!uuid || !uuid[0]) return -1;
-    reg_route_t route = { ptype, (phost && phost[0] && pport) ? phost : NULL, pport };
     if (max_attempts < 1) max_attempts = 1;
     /* The link the user must open while signed in to attach this node to the
      * account. EarnApp only turns a device green after it is linked. */
@@ -177,7 +173,7 @@ static int do_register(const char *uuid, proxy_type_t ptype, const char *phost, 
         reg_rate_wait();
         http_resp_t resp = {0};
         int rc = client_request("POST", "/install_device", body, (size_t)blen,
-                                "application/json", &route, &resp);
+                                "application/json", route, &resp);
         int status = resp.status_code;
         long retry_after = (status == 429) ? parse_retry_after_ms(&resp) : -1;
 
@@ -222,8 +218,7 @@ static int do_register(const char *uuid, proxy_type_t ptype, const char *phost, 
 
 /* ---- is_ip_blocked: gate check the SDK makes before relaying ---- */
 int is_ip_blocked(const char *uuid, const char *ver, const char *arch,
-                  proxy_type_t ptype, const char *phost, uint16_t pport) {
-    reg_route_t route = { ptype, (phost && phost[0] && pport) ? phost : NULL, pport };
+                  const proxy_route_t *route) {
     char path[EAPP_MAX_URL];
     int pl = snprintf(path, sizeof(path),
                       "/is_ip_blocked?uuid=%s&version=%s&arch=%s&appid=%s",
@@ -232,7 +227,7 @@ int is_ip_blocked(const char *uuid, const char *ver, const char *arch,
     if (pl <= 0 || pl >= (int)sizeof(path)) return -1;
 
     http_resp_t resp = {0};
-    int rc = client_request("GET", path, NULL, 0, "application/json", &route, &resp);
+    int rc = client_request("GET", path, NULL, 0, "application/json", route, &resp);
     if (rc != 0) { http_resp_free(&resp); return -1; }
 
     int blocked = -1;
@@ -248,17 +243,16 @@ int is_ip_blocked(const char *uuid, const char *ver, const char *arch,
 }
 
 /* ---- get_bw_stats: reported bandwidth + lifetime earnings ---- */
-int get_bw_stats(const char *uuid, proxy_type_t ptype, const char *phost, uint16_t pport,
+int get_bw_stats(const char *uuid, const proxy_route_t *route,
                  char *out, size_t outlen) {
     if (!out || outlen == 0) return -1;
     out[0] = '\0';
-    reg_route_t route = { ptype, (phost && phost[0] && pport) ? phost : NULL, pport };
     char path[EAPP_MAX_URL];
     int pl = snprintf(path, sizeof(path), "/get_bw_stats?uuid=%s", uuid ? uuid : "");
     if (pl <= 0 || pl >= (int)sizeof(path)) return -1;
 
     http_resp_t resp = {0};
-    int rc = client_request("GET", path, NULL, 0, "application/json", &route, &resp);
+    int rc = client_request("GET", path, NULL, 0, "application/json", route, &resp);
     if (rc != 0) { http_resp_free(&resp); return -1; }
     if (resp.status_code == 200 && resp.body.len > 0 && resp.body.data) {
         size_t n = resp.body.len < outlen - 1 ? resp.body.len : outlen - 1;
@@ -751,15 +745,15 @@ int registration_wait_linked(char **uuids, int n, int goal) {
     return -1;
 }
 
-int register_node_attempts(const char *uuid, proxy_type_t ptype, const char *phost,
-                           uint16_t pport, char *url_out, size_t url_len,
-                           int max_attempts) {
+int register_node_attempts(const char *uuid, const proxy_route_t *route,
+                           char *url_out, size_t url_len, int max_attempts) {
     if (max_attempts < 1) max_attempts = 1;
-    return do_register(uuid, ptype, phost, pport, url_out, url_len, max_attempts);
+    return do_register(uuid, route, url_out, url_len, max_attempts);
 }
 
-int register_node(const char *uuid, proxy_type_t ptype, const char *phost, uint16_t pport, char *url_out, size_t url_len) {
-    return do_register(uuid, ptype, phost, pport, url_out, url_len, 3);
+int register_node(const char *uuid, const proxy_route_t *route,
+                  char *url_out, size_t url_len) {
+    return do_register(uuid, route, url_out, url_len, 3);
 }
 
 /* ===== Client-plane HTTP with automatic host fallback =====
@@ -776,22 +770,8 @@ static int client_attempt(const reg_route_t *route,
                           int timeout_sec, http_resp_t *resp) {
     tls_ctx_t *ctx = tls_ctx_create(1, 1);
     if (!ctx) return -1;
-    tls_conn_t *conn = NULL;
-    if (route && route->host && route->host[0] && route->port) {
-        int sock = tcp_connect_host(route->host, route->port, timeout_sec);
-        if (sock >= 0) {
-            int ok = (route->type == PROXY_SOCKS5)
-                ? socks5_handshake(sock, connect_host, 443, timeout_sec)
-                : http_connect_handshake(sock, connect_host, 443, timeout_sec);
-            if (!ok) {
-                close(sock);
-            } else {
-                conn = tls_attach_socket(ctx, sock, sni_host, timeout_sec);
-            }
-        }
-    } else {
-        conn = tls_connect_sni(ctx, connect_host, sni_host, 443, timeout_sec);
-    }
+    tls_conn_t *conn = proxy_tls_dial(ctx, route, connect_host, sni_host, 443,
+                                      timeout_sec);
     if (!conn) { tls_ctx_free(ctx); return -1; }
     int rc = http_request(conn, method, path, host_header, content_type,
                           body, body_len, EAPP_UA, resp);
@@ -900,7 +880,7 @@ static void *reg_worker(void *arg) {
         }
         char url[512];
 
-        int ret = register_node(uuid, PROXY_HTTP, NULL, 0, url, sizeof(url));
+        int ret = register_node(uuid, NULL, url, sizeof(url));
 
         pthread_mutex_lock(args->mutex);
         if (ret == 0) {
