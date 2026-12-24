@@ -104,21 +104,46 @@ earnapp2/
   include/eapp.h          # unified header: semua tipe, konstanta, protokol
   src/
     common.c              # buffer, DNS cache/resolver, parser JSON + aksesor
-    tls.c                 # TLS (verifikasi + SNI), HTTP/1.1 client
-    ws.c                  # framing WS (masking, ping/pong, fragment)
-    net.c                 # TCP connect + DNS + SOCKS5/HTTP CONNECT
+    loop.c                # epoll loop tunggal: fd readiness, timer heap, deferred queue, work pool 8 thread
+    stream.c              # abstraksi eapp_stream_t (fd/TLS borrow/own, pending drain)
+    tls.c                 # TLS (verifikasi CA+SAN, pin lokal), nested TLS (https proxy), I/O event async, HTTP/1.1 client
+    ws.c                  # framing WS (masking, ping/pong, fragment) + parser/encoder incremental async
+    net.c                 # TCP connect + DNS + 6 dialek proxy (HTTP/HTTPS CONNECT, SOCKS4/4a/5/5h), URL parse/encode
+    dial.c                # dialer async control plane: DNS->TCP->proxy->TLS->WS upgrade tanpa blocking
     config.c              # sdk_config fetch + cloud_config decode_base64_shift
     status.c              # idle_metrics + status_send heartbeat + status_get lengkap
     registration.c        # control plane: register/install_device, is_ip_blocked, is_linked, appConfig
-    tunnel.c              # agent tunnel: mux TCP/UDP, stream_opt/use_ack, timeline, DNS
-    proxy.c               # pool + geo + data-plane probe + allow-list negara
-    worker.c              # orkestrasi worker per-node + rotasi exit + heartbeat/redirect
+    tunnel.c              # agent tunnel: mux TCP/UDP, stream_opt/use_ack, timeline, DNS (masih thread, transisi)
+    proxy.c               # pool + fetch API/raw + probe via jalur dial produksi + geo + allow-list negara + ban
+    worker.c              # sesi control per-node di atas satu loop (loop_session_t) + rotasi exit + heartbeat/redirect + maintainer/fill via work pool
     registry.c            # nodes.txt I/O + helper file atomik
     util.c                # logging + waktu
     main.c                # argv (-n/--new, -c/--country, --direct), sinyal shutdown
   tests/                  # test_main.c + test_tunnel.c + test_worker.c + mock_server.c
   Makefile                # -std=c11 -O2 -Wall -Wextra, -lssl -lcrypto -lpthread -ldl -lz
+  .github/workflows/      # ci.yml (build -Werror + test + ASan/UBSan), live-validate.yml (soak berjam-jam, registry dari secret)
 ```
+
+**Transport proxy & validasi earning (implementasi saat ini):**
+- Dialek yang didukung: `http://`, `https://`, `socks4://`, `socks4a://`, `socks5://`,
+  `socks5h://`, plus `host:port` polos (default HTTP). Semua punya transport nyata; tidak ada
+  fallback diam-diam ke HTTP/SOCKS5 untuk skema yang tidak dikenal.
+- Kredensial `[user[:pass]@]` di-percent-decode saat load dan di-encode saat save; dipakai
+  sesuai dialek (HTTP Basic di CONNECT, SOCKS5 RFC 1929, SOCKS4 userid). Password tanpa user
+  ditolak. DNS lokal untuk `http`/`https`/`socks4`/`socks5`; hostname dikirim apa adanya untuk
+  `socks4a`/`socks5h`. `https://` = TLS terverifikasi ke proxy → CONNECT → TLS target bersarang
+  (control) / byte stream di dalam TLS proxy (data plane).
+- Metadata provider (`is_datacenter`, `tls_intercepted`, hosting, transparency, status, dll.)
+  **tidak pernah** menolak kandidat; hanya endpoint malformed dan negara yang diblokir yang
+  dilewati. Probe liveness memakai jalur dial produksi (WS terverifikasi ke
+  `proxyjs.brdtnet.com` + CONNECT `1.1.1.1:443`) dan mencatat transport yang benar-benar lolos.
+- Startup tidak menunggu pool: jika `proxies.txt` kosong/hilang, worker langsung jalan dan
+  `proxy_maintainer` mengisi pool di background (fetch API/raw konkuren, probe, geo-filter;
+  semua fase ber-deadline) lalu menyimpan hasil setiap fill/top-up yang berhasil ke
+  `proxies.txt` (merge 600 entri per fill; jalur `-pf` tidak fetch provider).
+- Daemon yang sedang berjalan memantau `nodes.txt` (~1 detik) lewat `registry_watcher` dan
+  menambahkan worker hanya untuk UUID aktif yang belum ada di fleet; node yang dipromosikan
+  proses `-n` terpisah (save atomik temp+rename) langsung ikut berjalan tanpa restart.
 
 **Temuan §3 di atas adalah snapshot audit awal; perbaikan yang sudah diterapkan:**
 1. `status_send` heartbeat berkala (memakai `activity_intervals` dari `sdk_config`) — `worker.c`.
