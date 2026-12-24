@@ -238,12 +238,20 @@ static int dial_build_http_connect(eapp_dial_t *d, const char *target_host,
 
     char auth[640] = {0};
     if (user && user[0]) {
-        char up[260];
+        char up[256];
         size_t ul = strlen(user);
         size_t pl = pass ? strlen(pass) : 0;
         if (ul > 127 || pl > 127) return -1;
-        snprintf(up, sizeof(up), "%s%s%s", user, pl ? ":" : "",
-                 pl ? pass : "");
+        /* Explicit copy instead of snprintf("%s%s%s"): the length checks
+         * above bound the result to 255+NUL, and GCC's format-truncation
+         * analysis cannot infer that through %s arguments. */
+        memcpy(up, user, ul);
+        up[ul] = '\0';
+        if (pl) {
+            up[ul] = ':';
+            memcpy(up + ul + 1, pass, pl);
+            up[ul + 1 + pl] = '\0';
+        }
         char b64[512];
         int n = EVP_EncodeBlock((unsigned char *)b64,
                                 (const unsigned char *)up, (int)strlen(up));
