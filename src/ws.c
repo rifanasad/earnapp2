@@ -710,17 +710,18 @@ int ws_validate_upgrade_response(const char *resp, size_t len,
                                  const char *expected_accept,
                                  size_t *header_end) {
     if (!resp || len < 4 || !expected_accept || !expected_accept[0]) return 0;
-    char *marker = memmem(resp, len, "\r\n\r\n", 4);
+    /* All scan pointers stay inside the const response buffer. */
+    const char *marker = memmem(resp, len, "\r\n\r\n", 4);
     if (!marker) return 0;
     size_t hend = (size_t)(marker - resp) + 4;
     if (hend > len) return 0;
 
     /* Status line: HTTP/1.x 101 (followed by end-of-line or SP). */
-    char *line_end = memmem(resp, hend, "\r\n", 2);
+    const char *line_end = memmem(resp, hend, "\r\n", 2);
     if (!line_end) return 0;
     if ((size_t)(line_end - resp) < 8) return 0;
     if (strncmp(resp, "HTTP/", 5) != 0) return 0;
-    char *sp = memchr(resp, ' ', (size_t)(line_end - resp));
+    const char *sp = memchr(resp, ' ', (size_t)(line_end - resp));
     if (!sp) return 0;
     if ((size_t)(line_end - sp) < 4) return 0;
     if (strncmp(sp + 1, "101", 3) != 0) return 0;
