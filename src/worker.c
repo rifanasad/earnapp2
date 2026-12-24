@@ -1010,14 +1010,27 @@ static void session_finish(loop_session_t *s, int action) {
         return;
     }
     if (action == WORKER_SESSION_DECLINE) {
-        s->backoff_s = 1;
         uint64_t until = w->cooldown_until_ms;
         w->cooldown_until_ms = 0;
         uint64_t now = time_ms();
-        if (until > now)
+        if (until > now) {
+            /* Server-mandated cooldown: wait it out, then reconnect fresh. */
+            s->backoff_s = 1;
             session_schedule_attempt(s, until - now);
-        else
-            session_schedule_attempt(s, 0);
+            return;
+        }
+        /* cooldown_ms=0/elapsed: pace the reconnect with the session backoff
+         * (1..60s, doubling) instead of retrying instantly — the live server
+         * answers ip_quality declines with cooldown_ms=0, and an immediate
+         * retry storm hammers the control plane while the exit stays
+         * declined. The exit rotation itself already happened in
+         * handle_decline (proxy bans + reassign). */
+        uint64_t delay_s = s->backoff_s +
+                           (rng_next(&s->rng) % (s->backoff_s + 1));
+        if (delay_s > 60) delay_s = 60;
+        s->backoff_s = s->backoff_s >= 60 ? 60 : s->backoff_s * 2;
+        if (s->backoff_s > 60) s->backoff_s = 60;
+        session_schedule_attempt(s, delay_s * 1000ULL);
         return;
     }
 
