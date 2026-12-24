@@ -1235,7 +1235,12 @@ static int proxy_pool_filter_countries_until(proxy_pool_t *pool,
         if (deadline_ms && time_ms() >= deadline_ms) { timed_out = 1; break; }
         if (i < pool->count && pool->proxies[i].alive &&
             inet_pton(AF_INET, pool->proxies[i].host, &(struct in_addr){0}) == 1) {
-            snprintf(bips[n], sizeof(bips[n]), "%s", pool->proxies[i].host);
+            /* inet_pton succeeded => a dotted-IPv4 literal (<= 15 chars),
+             * but copy through an explicit bound so the guarantee is visible
+             * to the compiler (and to -Wformat-truncation). */
+            size_t hl = strlen(pool->proxies[i].host);
+            if (hl >= sizeof(bips[n])) continue; /* unreachable */
+            memcpy(bips[n], pool->proxies[i].host, hl + 1);
             bidx[n] = i;
             n++;
         }

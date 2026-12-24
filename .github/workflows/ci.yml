@@ -15,7 +15,9 @@ jobs:
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y gcc make libssl-dev zlib1g-dev
       - name: Build with -Werror
-        run: make clean && make CFLAGS="-std=c11 -O2 -Wall -Wextra -Wno-unused-parameter -Werror"
+        # -k keeps going after a failed translation unit so one run reports
+        # every warning-as-error instead of one per push.
+        run: make clean && make -k CFLAGS="-std=c11 -O2 -Wall -Wextra -Wno-unused-parameter -Werror"
       - name: Run test suite
         run: make test
 

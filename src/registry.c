@@ -282,7 +282,9 @@ int eapp_state_init(const char *nodes_override, const char *proxy_override) {
     if (nodes_override && strlen(nodes_override) >= EAPP_STATE_PATH_MAX) return -1;
     if (proxy_override && strlen(proxy_override) >= EAPP_STATE_PATH_MAX) return -1;
 
-    char statedir[EAPP_STATE_PATH_MAX];
+    /* 32 bytes of headroom so the "<statedir>/<suffix>" joins below can never
+     * exceed EAPP_STATE_PATH_MAX (the suffixes are at most 20 chars). */
+    char statedir[EAPP_STATE_PATH_MAX - 32];
     const char *env_dir = getenv("EAPP_STATE_DIR");
     if (env_dir && env_dir[0]) {
         if (strlen(env_dir) >= EAPP_STATE_PATH_MAX - 32) return -1;
@@ -290,7 +292,8 @@ int eapp_state_init(const char *nodes_override, const char *proxy_override) {
     } else {
         const char *home = getenv("HOME");
         if (!home || !home[0]) home = ".";
-        if (strlen(home) >= EAPP_STATE_PATH_MAX - 32) return -1;
+        /* 48 = 32 headroom + 10 for the trailing "/.earnapp". */
+        if (strlen(home) >= EAPP_STATE_PATH_MAX - 48) return -1;
         snprintf(statedir, sizeof(statedir), "%s/.earnapp", home);
     }
     if (mkdir_p(statedir, 0700) != 0) return -1;
