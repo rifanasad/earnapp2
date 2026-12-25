@@ -981,7 +981,7 @@ static void *test_worker(void *arg) {
     return NULL;
 }
 
-#define PROXY_TEST_MAX_WORKERS 128
+#define PROXY_TEST_MAX_WORKERS 256
 
 int proxy_pool_test_all(proxy_pool_t *pool, int workers, int timeout_sec, int sample,
                         uint64_t deadline_ms) {
@@ -1437,13 +1437,14 @@ int proxy_pool_rank_and_save(proxy_pool_t *pool, int keep_max) {
 #define PROXY_FETCH_MIN_MS 30000ULL
 #define PROXY_FETCH_MAX_MS 90000ULL
 
-/* Bootstrap the pool from providers when proxies.txt is empty/missing. Bounded
- * by budget_sec wall-clock and shutdown-aware. Fetches API+raw sources
+/* Bootstrap the pool from providers when proxies.txt is missing or thin; main()
+ * calls this synchronously at startup before starting workers. Bounded by
+ * budget_sec wall-clock and shutdown-aware. Fetches API+raw sources
  * (country-aware via proxy_source_url_for_country), caps candidates, liveness
  * tests with a hard deadline (untested -> dead), geo-filters within the
  * remaining budget (unverified at deadline -> dead), and persists the survivors
  * to EAPP_PROXY_FILE. Returns the usable (alive) count, or 0 on
- * shutdown/offline/empty. The caller decides whether to exit. */
+ * shutdown/offline/empty. */
 int proxy_pool_bootstrap(proxy_pool_t *pool, int budget_sec) {
     if (!pool || daemon_shutting_down()) return 0;
     if (budget_sec <= 0) budget_sec = 120;

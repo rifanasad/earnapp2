@@ -36,6 +36,7 @@ static int g_direct_mode = 0;
 static int g_dry_pool_warned = 0;
 static pthread_mutex_t g_workers_mutex = PTHREAD_MUTEX_INITIALIZER;
 static void (*g_spawn_test_hook)(const char *uuid) = NULL;
+static int (*g_reg_test_hook)(const char *uuid) = NULL;
 static volatile sig_atomic_t g_shutdown = 0;
 
 static proxy_pool_t *g_proxy_pool = NULL;
@@ -758,6 +759,7 @@ typedef struct loop_session {
     int want_write;      /* pending output: keep LOOP_WRITE armed */
 
     uint64_t stagger_timer;
+    uint64_t reg_timer;
     uint64_t beat_timer;
     uint64_t retry_timer;
     uint64_t rng;
@@ -771,6 +773,7 @@ typedef struct loop_session {
     uint64_t backoff_s;
     int registered;      /* control-plane registration succeeded */
     int reg_inflight;    /* registration work job in flight */
+    int reg_pending;     /* registration slot timer armed */
 } loop_session_t;
 
 /* Forward declarations (the state machine is mutually recursive). */
@@ -784,6 +787,7 @@ static void session_dispatch_frames(loop_session_t *s);
 static void session_teardown_conn(loop_session_t *s);
 static void session_start_dial(loop_session_t *s);
 static void session_submit_registration(loop_session_t *s);
+static void session_queue_registration(loop_session_t *s);
 static void session_arm_heartbeat(loop_session_t *s);
 static void session_beat_cb(void *arg);
 static void session_attempt_cb(void *arg);
@@ -803,6 +807,11 @@ static void session_clear_timers(loop_session_t *s) {
     if (s->stagger_timer) {
         loop_timer_cancel(s->loop, s->stagger_timer);
         s->stagger_timer = 0;
+    }
+    if (s->reg_timer) {
+        loop_timer_cancel(s->loop, s->reg_timer);
+        s->reg_timer = 0;
+        s->reg_pending = 0;
     }
     if (s->beat_timer) {
         loop_timer_cancel(s->loop, s->beat_timer);
@@ -1083,10 +1092,10 @@ static void session_attempt(loop_session_t *s) {
             return;
         }
     }
-    if (!s->registered && !s->reg_inflight) {
-        session_submit_registration(s);
-        return; /* the dial starts when registration completes */
-    }
+    /* Dial immediately; /install_device is queued on a paced loop timer so
+     * the whole fleet comes online together instead of one node every 2s. */
+    if (!s->registered && !s->reg_inflight && !s->reg_pending)
+        session_queue_registration(s);
     session_start_dial(s);
 }
 
@@ -1127,8 +1136,11 @@ static void session_reg_work(void *arg) {
     const proxy_route_t *rp = (!direct && phost[0] && pport) ? &route : NULL;
 
     char install_url[1024] = {0};
-    job->result = register_node_attempts(w->uuid, rp, install_url,
-                                         sizeof(install_url), 3);
+    if (g_reg_test_hook)
+        job->result = g_reg_test_hook(w->uuid);
+    else
+        job->result = register_node_attempts(w->uuid, rp, install_url,
+                                             sizeof(install_url), 3);
     if (job->result == 0) {
         /* install_device is re-run per worker on every start; the claim URL is
          * debug-only here so earnapp.com/r/ links surface only for genuinely
@@ -1151,18 +1163,42 @@ static void session_reg_done(void *arg) {
             s->registered = 1;
             s->w->registered = 1;
         }
-        session_start_dial(s);
     }
     session_release(s);
 }
 
+/* Registration (/install_device) is best-effort bookkeeping for already
+ * linked nodes; the control tunnel dials without waiting for it. The shared
+ * registration gate spaces requests 2s apart, so schedule each session's
+ * submission on the loop instead of parking work-pool threads in sleep. That
+ * keeps the pool free for dial DNS and background proxy refills. */
+#define SESSION_REG_SLOT_MS 2000ULL
+static uint64_t g_reg_next_slot_ms = 0;
+
+static void session_reg_slot_cb(void *arg) {
+    loop_session_t *s = (loop_session_t *)arg;
+    s->reg_timer = 0;
+    s->reg_pending = 0;
+    if (s->stopped || daemon_shutting_down()) return;
+    if (s->registered || s->reg_inflight) return;
+    session_submit_registration(s);
+}
+
+static void session_queue_registration(loop_session_t *s) {
+    if (!s || s->stopped || daemon_shutting_down()) return;
+    if (s->registered || s->reg_inflight || s->reg_pending) return;
+    uint64_t now = time_ms();
+    uint64_t slot = g_reg_next_slot_ms > now ? g_reg_next_slot_ms : now;
+    g_reg_next_slot_ms = slot + SESSION_REG_SLOT_MS;
+    s->reg_pending = 1;
+    s->reg_timer = loop_timer_once(s->loop, slot - now,
+                                   session_reg_slot_cb, s);
+    if (!s->reg_timer) s->reg_pending = 0;
+}
+
 static void session_submit_registration(loop_session_t *s) {
     reg_job_t *job = calloc(1, sizeof(*job));
-    if (!job) {
-        /* Out of memory: skip this registration cycle but still connect. */
-        session_start_dial(s);
-        return;
-    }
+    if (!job) return; /* keep the session connected; retry next reconnect */
     job->s = s;
     s->reg_inflight = 1;
     session_retain(s);
@@ -1170,7 +1206,6 @@ static void session_submit_registration(loop_session_t *s) {
         s->reg_inflight = 0;
         free(job);
         session_release(s);
-        session_start_dial(s);
     }
 }
 
@@ -1380,10 +1415,9 @@ int worker_loop_start(worker_t *w, eapp_loop_t *loop) {
     }
     w->ws_tx_off = 0;
 
-    /* Startup stagger: avoid N workers handshaking simultaneously. */
-    uint64_t stagger_ms =
-        (uint64_t)w->worker_id * 100 + (rng_next(&s->rng) % 100);
-    s->stagger_timer = loop_timer_once(loop, stagger_ms, session_stagger_cb, s);
+    /* Start every session on the first loop turn (no per-worker stagger):
+     * the fleet should come online together like one flow. */
+    s->stagger_timer = loop_timer_once(loop, 0, session_stagger_cb, s);
     if (!s->stagger_timer) {
         w->ws_async = 0;
         w->loop_session = NULL;
@@ -1498,6 +1532,10 @@ static int spawn_worker_for_uuid(const char *uuid) {
     }
     w->thread_started = 1;
     return 1;
+}
+
+void workers_set_registration_test_hook(int (*hook)(const char *uuid)) {
+    g_reg_test_hook = hook;
 }
 
 void workers_set_spawn_test_hook(void (*hook)(const char *uuid)) {
@@ -1836,13 +1874,15 @@ static void maintainer_tick_cb(void *arg) {
 
 /* ===== Public entry point ===== */
 
-int workers_run(node_registry_t *reg, proxy_pool_t *pool, int direct) {
+int workers_run(node_registry_t *reg, proxy_pool_t *pool, int direct,
+                int startup_filled) {
     if (!reg || reg->count == 0) {
         log_error("No nodes to run");
         return 1;
     }
     g_direct_mode = direct;
     g_dry_pool_warned = 0;
+    g_reg_next_slot_ms = 0;
     g_proxy_pool = pool;
     g_proxy_slots_cap = pool->count ? pool->count : 1;
     g_proxy_in_use = calloc(g_proxy_slots_cap, sizeof(unsigned char));
@@ -1899,6 +1939,7 @@ int workers_run(node_registry_t *reg, proxy_pool_t *pool, int direct) {
         g_maint = calloc(1, sizeof(*g_maint));
         if (g_maint) {
             g_maint->loop = loop;
+            g_maint->last_refill = startup_filled ? time_ms() : 0;
             g_maint->last_housekeeping = time_ms();
             g_maint->empty_retry_ms = 10000;
             g_maint->next_run_ms = time_ms(); /* first fill runs immediately */

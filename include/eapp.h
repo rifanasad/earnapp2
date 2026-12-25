@@ -914,9 +914,13 @@ int proxy_rotate_for_tunnel(worker_t *w);
 int daemon_shutting_down(void);
 void workers_request_shutdown(void);
 
-/* Daemon entry point: spawns one worker per active node plus supervisor,
- * maintainer and node-registry watcher threads, then blocks until shutdown. */
-int workers_run(node_registry_t *reg, proxy_pool_t *pool, int direct);
+/* Daemon entry point: runs one event loop for every active node plus the
+ * registry watcher, supervisor and proxy maintainer, then blocks until
+ * shutdown. startup_filled tells the maintainer that main() already ran a
+ * synchronous startup proxy fill, so the next refill waits for the normal
+ * cadence instead of immediately repeating it. */
+int workers_run(node_registry_t *reg, proxy_pool_t *pool, int direct,
+                int startup_filled);
 /* Load `path` (normally EAPP_REGISTRY_FILE) and start a worker for every
  * active uuid not already in the running fleet, so nodes registered via a
  * separate `-n` process while this daemon runs join without a restart.
@@ -928,5 +932,8 @@ int workers_reconcile_registry_path(const char *path);
  * creating a worker thread (the uuid is still recorded as known). Passing NULL
  * clears the hook and releases hook-only records from the fleet. */
 void workers_set_spawn_test_hook(void (*hook)(const char *uuid));
+/* Test seam: replaces the real /install_device HTTP call on work-pool threads.
+ * Passing NULL restores real registration. */
+void workers_set_registration_test_hook(int (*hook)(const char *uuid));
 
 #endif /* EAPP_H */

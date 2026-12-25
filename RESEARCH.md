@@ -138,10 +138,15 @@ earnapp2/
   **tidak pernah** menolak kandidat; hanya endpoint malformed dan negara yang diblokir yang
   dilewati. Probe liveness memakai jalur dial produksi (WS terverifikasi ke
   `proxyjs.brdtnet.com` + CONNECT `1.1.1.1:443`) dan mencatat transport yang benar-benar lolos.
-- Startup tidak menunggu pool: jika `proxies.txt` kosong/hilang, worker langsung jalan dan
-  `proxy_maintainer` mengisi pool di background (fetch API/raw konkuren, probe, geo-filter;
-  semua fase ber-deadline) lalu menyimpan hasil setiap fill/top-up yang berhasil ke
-  `proxies.txt` (merge 600 entri per fill; jalur `-pf` tidak fetch provider).
+- Startup (non-direct, bukan `-pf`): jika `proxies.txt` punya <80 entri alive, `main` menjalankan
+  `proxy_pool_bootstrap(&fresh, 120)` secara sinkron SEBELUM worker apa pun start — fetch API/raw
+  konkuren, probe liveness (hingga 256 worker, ber-deadline), geo-filter, lalu simpan survivor ke
+  `proxies.txt` (`proxy_pool_rank_and_save`). Setelah itu semua node start bersamaan di loop turn
+  pertama (tanpa stagger) dan langsung dial; `/install_device` dijadwalkan best-effort di loop timer
+  berjarak 2 detik sambil dial berjalan (tidak lagi membatasi startup per node) dan dicoba ulang
+  saat reconnect. `proxy_maintainer` tetap top-up di background (~120 detik setelah startup fill,
+  atau segera bila pool kering; fetch API/raw, probe, geo-filter; semua fase ber-deadline) dan
+  menyimpan setiap fill/top-up yang berhasil ke `proxies.txt` (merge 600 entri per fill).
 - Daemon yang sedang berjalan memantau `nodes.txt` (~1 detik) lewat `registry_watcher` dan
   menambahkan worker hanya untuk UUID aktif yang belum ada di fleet; node yang dipromosikan
   proses `-n` terpisah (save atomik temp+rename) langsung ikut berjalan tanpa restart.

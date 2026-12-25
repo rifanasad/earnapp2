@@ -8,8 +8,9 @@
  *   -c CC, --country CC  allow-list a single ISO 3166-1 alpha-2 country, e.g. -c US
  *   --direct          run without a proxy (home IP) — disabled by default here
  *
- * Default (no flags): load every proxy from proxies.txt, spread workers over
- * them, and run every active node in nodes.txt.
+ * Default (no flags): fetch and validate a proxy list into proxies.txt when
+ * the pool is empty or thin, then start every active node in nodes.txt
+ * together over it.
  */
 
 #define _GNU_SOURCE
@@ -24,9 +25,9 @@
 #include <errno.h>
 #include <sys/stat.h>
 
-/* When proxies.txt is missing/empty in normal (non-direct) mode, the proxy
- * fill runs in the maintainer thread immediately after workers start; it no
- * longer blocks this process. See proxy_maintainer() in src/worker.c. */
+/* In normal (non-direct) mode a fresh proxy list is fetched, validated and
+ * saved to proxies.txt before any node starts, so the fleet comes online
+ * together over a ready pool instead of trickling in behind the maintainer. */
 
 static void usage(const char *prog) {
     fprintf(stderr,
@@ -337,19 +338,50 @@ int main(int argc, char **argv) {
 
     proxy_pool_t pool;
     memset(&pool, 0, sizeof(pool));
+    int fresh_filled = 0;
     if (!direct) {
-        int bootstrapped = 0;
-        if (proxy_pool_load(EAPP_PROXY_FILE, &pool) <= 0) {
-            if (eapp_proxy_user_provided()) {
-                log_error("No usable proxies in user-provided %s; refusing to fetch "
-                          "from providers because -pf was given", EAPP_PROXY_FILE);
-                registry_free(&reg);
-                return 1;
-            }
-            log_info("No usable proxies in %s; starting workers and filling the "
-                     "pool from providers in the background...", EAPP_PROXY_FILE);
-            bootstrapped = 1;
+        int loaded = proxy_pool_load(EAPP_PROXY_FILE, &pool);
+        if (loaded <= 0 && eapp_proxy_user_provided()) {
+            log_error("No usable proxies in user-provided %s; refusing to fetch "
+                      "from providers because -pf was given", EAPP_PROXY_FILE);
+            registry_free(&reg);
+            return 1;
         }
+        size_t alive = 0;
+        for (size_t i = 0; i < pool.count; i++)
+            if (pool.proxies[i].alive && !pool.proxies[i].banned) alive++;
+
+        /* Fetch a fresh validated list and persist it before any node starts.
+         * Otherwise the fleet sits waiting on the background maintainer while
+         * stale exits get handed out, and proxies.txt only appears minutes
+         * later. */
+        if (!eapp_proxy_user_provided() && alive < 80 &&
+            !daemon_shutting_down()) {
+            log_info("Startup: fetching fresh proxy list and saving to %s "
+                     "(current alive: %zu)...", EAPP_PROXY_FILE, alive);
+            proxy_pool_t fresh;
+            memset(&fresh, 0, sizeof(fresh));
+            int usable = proxy_pool_bootstrap(&fresh, 120);
+            if (usable > 0) {
+                proxy_pool_free(&pool);
+                pool = fresh;   /* ownership moved */
+                memset(&fresh, 0, sizeof(fresh));
+                fresh_filled = 1;
+                log_info("Startup: %d validated proxies saved to %s; starting "
+                         "all nodes together", usable, EAPP_PROXY_FILE);
+            } else {
+                log_warn("Startup: fresh proxy fill found no usable exits; %s",
+                         loaded > 0 ? "keeping the existing pool"
+                                    : "retrying in the background");
+            }
+            proxy_pool_free(&fresh);
+        }
+        if (daemon_shutting_down()) {
+            proxy_pool_free(&pool);
+            registry_free(&reg);
+            return 0;
+        }
+
         /* Spread workers randomly so no single host gets hammered. */
         for (size_t i = pool.count; i > 1; i--) {
             size_t j = (size_t)rand() % i;
@@ -357,20 +389,19 @@ int main(int argc, char **argv) {
             pool.proxies[i-1] = pool.proxies[j];
             pool.proxies[j] = t;
         }
-        /* The bootstrap already geo-filtered (and persisted) its pool; running
+        /* The startup fill already geo-filtered (and persisted) its pool; running
          * the filter again under an allow-list risks a rate-limited second pass
          * emptying a pool bootstrap just succeeded on. */
-        if (!bootstrapped)
+        if (!fresh_filled)
             proxy_pool_filter_countries(&pool);
 
-        /* No destructive startup probe: the maintainer thread validates/refills
-         * every ~2 min. A probe here would mark the whole first-sample dead
-         * (the file's head is stale) and leave the daemon with zero exits. */
+        /* No destructive startup probe of a loaded file: the startup fill and
+         * the loop maintainer validate/refill on their own schedule. */
     } else {
         log_info("Direct mode: no proxy, using home IP");
     }
 
-    int rc = workers_run(&reg, &pool, direct);
+    int rc = workers_run(&reg, &pool, direct, fresh_filled);
     registry_free(&reg);
     proxy_pool_free(&pool);
     return rc;

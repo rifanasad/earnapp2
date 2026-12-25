@@ -272,11 +272,30 @@ static void test_worker_registry_reconcile(void) {
 typedef struct {
     atomic_int port;
     atomic_int accept_count;
+    atomic_llong first_accept_ms;
+    atomic_int reg_done_before_dial;
     int hs_ok;
     int frame_count;
     char frames[MAX_FRAMES][FRAME_CAP];
     eapp_loop_t *loop; /* quit target once the scenario completes */
 } loop_scenario_t;
+
+/* Test registration that returns only after the control dial has already
+ * connected. A session that waits for /install_device before dialing would
+ * deadlock here (and fail on safety timeout). */
+static loop_scenario_t *g_reg_scenario = NULL;
+
+static int loop_reg_hook(const char *uuid) {
+    (void)uuid;
+    loop_scenario_t *sc = g_reg_scenario;
+    if (!sc) return -1;
+    for (int i = 0; i < 500; i++) {
+        if (atomic_load(&sc->accept_count) > 0) return 0;
+        sleep_ms(10);
+    }
+    if (sc->accept_count == 0) atomic_store(&sc->reg_done_before_dial, 1);
+    return -1;
+}
 
 /* Server-side unmasked text frame (client frames stay masked). */
 static int srv_send_text(SSL *ssl, int fd, const char *json) {
@@ -322,6 +341,9 @@ static int loop_read_text(loop_scenario_t *sc, SSL *ssl, int fd) {
 
 static void loop_edge_handler(void *arg, int fd, SSL *ssl) {
     loop_scenario_t *sc = (loop_scenario_t *)arg;
+    long long zero = 0;
+    atomic_compare_exchange_strong(&sc->first_accept_ms, &zero,
+                                   (long long)time_ms());
     int n = atomic_fetch_add(&sc->accept_count, 1) + 1;
 
     char req[4096];
@@ -427,6 +449,8 @@ static void test_worker_loop_session(void) {
     memset(&sc, 0, sizeof(sc));
     atomic_init(&sc.port, 0);
     atomic_init(&sc.accept_count, 0);
+    atomic_init(&sc.first_accept_ms, 0);
+    atomic_init(&sc.reg_done_before_dial, 0);
 
     uint16_t port = 0;
     mock_server_t *srv = mock_server_start(1, loop_edge_handler, &sc, &port);
@@ -440,8 +464,10 @@ static void test_worker_loop_session(void) {
     w.direct = 1;
     w.conn_fd = -1;
     w.proxy_pool_idx = (size_t)-1;
-    w.worker_id = 0;
-    w.registered = 1; /* skip real registration HTTP in tests */
+    /* High id used to delay startup by several seconds in the old stagger;
+     * registration now runs while the control dial is already in flight. */
+    w.worker_id = 30;
+    w.registered = 0;
     pthread_mutex_init(&w.conn_lock, NULL);
     atomic_init(&w.tunnels, 0);
     atomic_init(&w.active_streams, 0);
@@ -453,12 +479,22 @@ static void test_worker_loop_session(void) {
     CHECK(loop != NULL, "loop create for worker session");
     if (!loop) { mock_server_stop(srv); pthread_mutex_destroy(&w.conn_lock); return; }
     sc.loop = loop;
+    g_reg_scenario = &sc;
+    workers_set_registration_test_hook(loop_reg_hook);
 
+    uint64_t loop_t0 = time_ms();
     CHECK(worker_loop_start(&w, loop) == 0, "worker_loop_start arms session");
     /* Safety net: never let a stuck scenario hang the suite. */
     loop_timer_once(loop, 15000, loop_quit_cb, loop);
     loop_run(loop);
 
+    long long first_accept = atomic_load(&sc.first_accept_ms);
+    CHECK(first_accept > 0 && (uint64_t)first_accept - loop_t0 < 1500,
+          "session dials immediately despite high worker_id (delay=%lld ms)",
+          first_accept > 0 ? first_accept - (long long)loop_t0 : -1LL);
+    CHECK(atomic_load(&sc.reg_done_before_dial) == 0 && w.registered == 1,
+          "registration job runs in parallel with control dial (w.registered=%d)",
+          w.registered);
     CHECK(strcmp(w.cid, "cid-loop") == 0,
           "loop session processed cid_set (got '%s')", w.cid);
     CHECK(atomic_load(&sc.accept_count) == 3,
@@ -495,6 +531,8 @@ static void test_worker_loop_session(void) {
               w.conn_fd == -1 && w.ws_async == 0,
           "worker_loop_stop clears all session state");
     loop_destroy(loop);
+    workers_set_registration_test_hook(NULL);
+    g_reg_scenario = NULL;
     mock_server_stop(srv);
     pthread_mutex_destroy(&w.conn_lock);
     unsetenv("SSL_CERT_FILE");
