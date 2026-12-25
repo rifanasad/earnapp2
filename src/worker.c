@@ -1775,6 +1775,10 @@ static void fleet_summary_cb(void *arg) {
             const proxy_t *p = &g_proxy_pool->proxies[i];
             if (p->alive && !p->banned && p->success > 0) proven++;
         }
+        /* Persist gate knowledge so the next run starts converged instead
+         * of re-learning the IP gate from zero. */
+        if (proven > 0)
+            proxy_proven_save(EAPP_PROVEN_FILE, g_proxy_pool);
     }
     pthread_mutex_unlock(&g_proxy_list_mutex);
     log_info("fleet: online=%d tunnels=%d alive=%zu proven=%zu | last 60s: "
@@ -2049,6 +2053,14 @@ int workers_run(node_registry_t *reg, proxy_pool_t *pool, int direct,
     }
     rebuild_alive_locked();
 
+    /* Attach gate-proven scores from previous runs so a fresh bootstrap pool
+     * starts with the exits EarnApp already accepted preferred from minute
+     * one instead of re-learning the gate from zero. */
+    int proven_attached = proxy_proven_load(EAPP_PROVEN_FILE, pool);
+    if (proven_attached > 0)
+        log_info("Attached gate-proven scores to %d proxy exit(s) from %s",
+                 proven_attached, EAPP_PROVEN_FILE);
+
     /* One event loop multiplexes every control session, the registry watcher,
      * the supervisor and the proxy maintainer. No per-node threads. */
     eapp_loop_t *loop = loop_create();
@@ -2134,6 +2146,11 @@ int workers_run(node_registry_t *reg, proxy_pool_t *pool, int direct,
      * flag; convert it into a quit before entering the loop. */
     if (daemon_shutting_down()) loop_quit(loop);
     loop_run(loop);
+
+    /* Final gate-knowledge persist (the 60s timer covers the last minute). */
+    pthread_mutex_lock(&g_proxy_list_mutex);
+    proxy_proven_save(EAPP_PROVEN_FILE, g_proxy_pool);
+    pthread_mutex_unlock(&g_proxy_list_mutex);
 
     /* Stop every control session on the (now idle) loop, then tear the loop
      * down; loop_destroy drains completions posted by in-flight work jobs. */

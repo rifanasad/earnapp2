@@ -4511,6 +4511,62 @@ static void test_event_loop(void) {
     }
 }
 
+static void test_proxy_proven_scores(void) {
+    const char *path = "tests/tmp_proven_scores.txt";
+    remove(path);
+
+    proxy_pool_t pool;
+    memset(&pool, 0, sizeof(pool));
+    CHECK(proxy_pool_add_ex(&pool, PROXY_HTTP, "198.51.100.10", 8080,
+                            NULL, NULL) == 0, "add pool exit a");
+    CHECK(proxy_pool_add_ex(&pool, PROXY_SOCKS5, "198.51.100.11", 1080,
+                            NULL, NULL) == 0, "add pool exit b");
+    pool.proxies[0].success = 3;
+    CHECK(proxy_proven_save(path, &pool) == 0, "proven save");
+
+    /* A fresh pool (like a new bootstrap) attaches the saved scores. */
+    proxy_pool_t fresh;
+    memset(&fresh, 0, sizeof(fresh));
+    CHECK(proxy_pool_add_ex(&fresh, PROXY_HTTP, "198.51.100.10", 8080,
+                            NULL, NULL) == 0, "add fresh a");
+    CHECK(proxy_pool_add_ex(&fresh, PROXY_SOCKS5, "198.51.100.11", 1080,
+                            NULL, NULL) == 0, "add fresh b");
+    CHECK(proxy_pool_add_ex(&fresh, PROXY_HTTP, "203.0.113.7", 3128,
+                            NULL, NULL) == 0, "add fresh c");
+    CHECK(proxy_proven_load(path, &fresh) == 1, "proven load attaches one");
+    CHECK(fresh.proxies[0].success == 3, "score attached");
+    CHECK(fresh.proxies[1].success == 0, "unproven stays zero");
+    CHECK(fresh.proxies[2].success == 0, "unmatched stays zero");
+
+    /* Malformed lines are skipped; missing file is not an error. */
+    FILE *f = fopen(path, "w");
+    CHECK(f != NULL, "reopen proven file");
+    if (f) {
+        fputs("garbage\n", f);
+        fputs("198.51.100.10 8080 5\n", f);
+        fputs("198.51.100.10 8080\n", f);
+        fputs("198.51.100.11 abc 2\n", f);
+        fputs("198.51.100.11 99999999 2\n", f);
+        fclose(f);
+    }
+    proxy_pool_t p2;
+    memset(&p2, 0, sizeof(p2));
+    CHECK(proxy_pool_add_ex(&p2, PROXY_HTTP, "198.51.100.10", 8080,
+                            NULL, NULL) == 0, "add p2 a");
+    CHECK(proxy_pool_add_ex(&p2, PROXY_SOCKS5, "198.51.100.11", 1080,
+                            NULL, NULL) == 0, "add p2 b");
+    CHECK(proxy_proven_load(path, &p2) == 1, "malformed skipped");
+    CHECK(p2.proxies[0].success == 5, "valid score attached");
+    CHECK(p2.proxies[1].success == 0, "bad port line skipped");
+    remove(path);
+    CHECK(proxy_proven_load(path, &p2) == 0, "missing file loads zero");
+
+    remove(path);
+    proxy_pool_free(&pool);
+    proxy_pool_free(&fresh);
+    proxy_pool_free(&p2);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     unsetenv("EAPP_TLS_SPKI_PINS");
@@ -4536,6 +4592,7 @@ int main(void) {
     test_provider_metadata_kept();
     test_proxy_pool_ops();
     test_proxy_pool_merge_alive();
+    test_proxy_proven_scores();
     test_proxy_country_url();
     test_proxy_test_deadline_sweep();
     test_proxy_geo_filter_deadline();

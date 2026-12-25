@@ -1946,6 +1946,82 @@ int proxy_pool_save(const char *path, const proxy_pool_t *pool) {
     return saved;
 }
 
+/* ===== Gate-proven scores (persisted across runs) =====
+ *
+ * Which exits EarnApp's IP gate actually accepted (success counts bumped in
+ * handle_connect_cmd) is knowledge the fleet earns at runtime. Without
+ * persistence every run re-learns it from zero, so the whole fleet burns its
+ * first minutes on gate-flagged exits. Format: one "host port score" line per
+ * exit with score > 0; malformed lines are skipped on load. */
+
+#define PROVEN_SCORE_MAX 1000000
+
+int proxy_proven_save(const char *path, const proxy_pool_t *pool) {
+    if (!path || !pool) return -1;
+    buf_t out;
+    if (buf_init(&out, 1024) != 0) return -1;
+    for (size_t i = 0; i < pool->count; i++) {
+        const proxy_t *p = &pool->proxies[i];
+        if (p->success <= 0) continue;
+        char entry[EAPP_MAX_HOSTNAME + 32];
+        int n = snprintf(entry, sizeof(entry), "%s %u %d\n", p->host,
+                         (unsigned)p->port, p->success);
+        if (n <= 0 || n >= (int)sizeof(entry)) continue;
+        if (buf_append(&out, entry, (size_t)n) != 0) {
+            buf_free(&out);
+            return -1;
+        }
+    }
+    int rc = file_write_all(path, out.data ? out.data : "", out.len);
+    buf_free(&out);
+    if (rc != 0) {
+        log_warn("proxy_proven_save: atomic write to %s failed", path);
+        return -1;
+    }
+    return 0;
+}
+
+int proxy_proven_load(const char *path, proxy_pool_t *pool) {
+    if (!path || !pool) return -1;
+    char *data = NULL;
+    size_t len = 0;
+    /* Absent file is not an error: a first run simply has no history. */
+    if (file_read_all(path, &data, &len) != 0) return 0;
+    int attached = 0;
+    char *save = NULL;
+    for (char *line = strtok_r(data, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
+        /* "host port score": the last two space-separated tokens are port
+         * and score; hostnames/IP literals never contain spaces. */
+        char *sp3 = strrchr(line, ' ');
+        if (!sp3) continue;
+        *sp3 = '\0';
+        char *sp2 = strrchr(line, ' ');
+        if (!sp2) continue;
+        *sp2 = '\0';
+        char *ep = NULL;
+        long port = strtol(sp2 + 1, &ep, 10);
+        if (ep == sp2 + 1 || *ep != '\0' || port <= 0 || port > 65535)
+            continue;
+        ep = NULL;
+        long score = strtol(sp3 + 1, &ep, 10);
+        if (ep == sp3 + 1 || *ep != '\0' || score <= 0) continue;
+        if (score > PROVEN_SCORE_MAX) score = PROVEN_SCORE_MAX;
+        const char *host = line;
+        if (!host[0]) continue;
+        for (size_t i = 0; i < pool->count; i++) {
+            proxy_t *p = &pool->proxies[i];
+            if (p->port != (uint16_t)port || strcmp(p->host, host) != 0)
+                continue;
+            if (score > p->success) p->success = (int)score;
+            attached++;
+            break;
+        }
+    }
+    free(data);
+    return attached;
+}
+
 int proxy_pool_merge_alive(proxy_pool_t *dest, const proxy_pool_t *cand,
                            size_t max_merge, const char *save_path) {
     if (!dest || !cand) return 0;

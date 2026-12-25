@@ -258,6 +258,7 @@ int mkdir_p(const char *path, mode_t mode) {
 static char g_state_nodes[EAPP_STATE_PATH_MAX];
 static char g_state_proxy[EAPP_STATE_PATH_MAX];
 static char g_state_banned[EAPP_STATE_PATH_MAX];
+static char g_state_proven[EAPP_STATE_PATH_MAX];
 static char g_state_urls[EAPP_STATE_PATH_MAX];
 static int g_state_inited = 0;
 static int g_proxy_user_provided = 0;
@@ -265,6 +266,7 @@ static int g_proxy_user_provided = 0;
 const char *eapp_nodes_file(void) { return g_state_inited ? g_state_nodes : "nodes.txt"; }
 const char *eapp_proxy_file(void) { return g_state_inited ? g_state_proxy : "proxies.txt"; }
 const char *eapp_banned_file(void) { return g_state_inited ? g_state_banned : "proxies_banned.txt"; }
+const char *eapp_proven_file(void) { return g_state_inited ? g_state_proven : "proxy_proven.txt"; }
 const char *eapp_wait_linked_file(void) { return g_state_inited ? g_state_urls : "wait_for_linked.txt"; }
 int eapp_proxy_user_provided(void) { return g_proxy_user_provided; }
 
@@ -314,6 +316,7 @@ int eapp_state_init(const char *nodes_override, const char *proxy_override) {
     }
 
     snprintf(g_state_banned, sizeof(g_state_banned), "%s/proxies_banned.txt", statedir);
+    snprintf(g_state_proven, sizeof(g_state_proven), "%s/proxy_proven.txt", statedir);
     snprintf(g_state_urls, sizeof(g_state_urls), "%s/wait_for_linked.txt", statedir);
     g_state_inited = 1;
     return 0;

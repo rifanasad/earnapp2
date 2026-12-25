@@ -60,6 +60,7 @@
 const char *eapp_nodes_file(void);
 const char *eapp_proxy_file(void);
 const char *eapp_banned_file(void);
+const char *eapp_proven_file(void);
 /* Temporary parking list of registered-but-not-yet-linked claim URLs
  * (wait_for_linked.txt). A uuid moves out of it into nodes.txt only when
  * /is_linked confirms the node is linked. */
@@ -81,6 +82,7 @@ void eapp_state_migrate_legacy(int nodes_overridden, int proxy_overridden);
 #define EAPP_REGISTRY_FILE       eapp_nodes_file()
 #define EAPP_PROXY_FILE          eapp_proxy_file()
 #define EAPP_BANNED_FILE         eapp_banned_file()
+#define EAPP_PROVEN_FILE         eapp_proven_file()
 #define EAPP_WAIT_LINKED_FILE    eapp_wait_linked_file()
 
 #define EAPP_MAX_HOSTNAME     256
@@ -668,6 +670,12 @@ int  proxy_pool_add_ex(proxy_pool_t *pool, proxy_type_t type, const char *host,
 int  proxy_pool_add_api_items(proxy_pool_t *pool, json_value_t *arr);
 int  proxy_pool_load(const char *path, proxy_pool_t *pool);
 int  proxy_pool_save(const char *path, const proxy_pool_t *pool);
+/* Gate-proven scores ("host port score" lines): save writes exits with
+ * success>0, load attaches the saved score to matching pool entries (max
+ * wins) and returns how many matched. Lets a fresh bootstrap pool start with
+ * the previous run's gate-passing exits preferred from minute one. */
+int  proxy_proven_save(const char *path, const proxy_pool_t *pool);
+int  proxy_proven_load(const char *path, proxy_pool_t *pool);
 /* Merge alive entries from `cand` into `dest`: duplicates that are dead and
  * not banned are revived with the candidate's dialect/credentials, new
  * endpoints are appended. `max_merge` caps additions/revivals (0 = unlimited).
