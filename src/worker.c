@@ -55,7 +55,13 @@ void worker_stat_tunnel_up(void) {
 void worker_stat_tunnel_down(void) {
     atomic_fetch_sub(&g_st_tunnels, 1);
 }
-static unsigned char *g_proxy_in_use = NULL;
+/* Per-exit live worker count (guarded by g_proxy_list_mutex). Proven exits
+ * (server accepted a tunnel_init on them) may share up to PROVEN_SHARE_CAP
+ * workers: free pools rarely yield many gate-passing exits, and giving each
+ * proven exit only one worker capped the fleet's active count at the number
+ * of proven exits. */
+#define PROVEN_SHARE_CAP 3
+static int *g_proxy_use_count = NULL;
 static size_t g_proxy_slots_cap = 0;
 static pthread_mutex_t g_proxy_list_mutex = PTHREAD_MUTEX_INITIALIZER;
 /* Active event loop for async-signal-safe shutdown wakeup (main sets it around
@@ -138,15 +144,25 @@ static void rebuild_alive_locked(void) {
     __atomic_store_n(&g_alive_count, n, __ATOMIC_RELEASE);
 }
 
-/* Caller must hold g_proxy_list_mutex. Grow the in-use bitmap to match the
+/* Caller must hold g_proxy_list_mutex. Grow the use-count array to match the
  * pool's current count (zero-initialising the new tail). */
 static void ensure_proxy_slots_locked(void) {
     if (!g_proxy_pool || g_proxy_pool->count <= g_proxy_slots_cap) return;
-    unsigned char *ni = realloc(g_proxy_in_use, g_proxy_pool->count);
+    int *ni = realloc(g_proxy_use_count, g_proxy_pool->count * sizeof(int));
     if (!ni) return;
-    memset(ni + g_proxy_slots_cap, 0, g_proxy_pool->count - g_proxy_slots_cap);
-    g_proxy_in_use = ni;
+    memset(ni + g_proxy_slots_cap, 0,
+           (g_proxy_pool->count - g_proxy_slots_cap) * sizeof(int));
+    g_proxy_use_count = ni;
     g_proxy_slots_cap = g_proxy_pool->count;
+}
+
+/* Caller must hold g_proxy_list_mutex. */
+static void proxy_use_acquire(size_t i) {
+    if (g_proxy_use_count && i < g_proxy_slots_cap) g_proxy_use_count[i]++;
+}
+static void proxy_use_release(size_t i) {
+    if (g_proxy_use_count && i < g_proxy_slots_cap && g_proxy_use_count[i] > 0)
+        g_proxy_use_count[i]--;
 }
 
 /* Clear the global pool pointer under lock once workers have stopped, so a
@@ -207,10 +223,13 @@ static int assign_worker(worker_t *w, int rotate) {
                 const proxy_t *p = &g_proxy_pool->proxies[i];
                 if (!p->alive || p->banned) continue;
                 if (rotate && i == old_pi) continue;
-                if (pass < 3 && g_proxy_in_use && i < g_proxy_slots_cap &&
-                    g_proxy_in_use[i])
+                int used = (g_proxy_use_count && i < g_proxy_slots_cap)
+                               ? g_proxy_use_count[i] : 0;
+                if (pass == 0) {
+                    if (p->success <= 0 || used >= PROVEN_SHARE_CAP) continue;
+                } else if (pass < 3 && used > 0) {
                     continue;
-                if (pass == 0 && p->success <= 0) continue;
+                }
                 if (pass == 1 && p->dial_fails > 0) continue;
                 chosen = i;
                 g_assign_cursor = (i + 1) % count;
@@ -227,7 +246,7 @@ static int assign_worker(worker_t *w, int rotate) {
             pthread_mutex_unlock(&g_proxy_list_mutex);
             return 0;
         }
-        if (g_proxy_in_use && old_pi < g_proxy_slots_cap) g_proxy_in_use[old_pi] = 0;
+        proxy_use_release(old_pi);
         w->proxy_pool_idx = (size_t)-1;
         w->proxy_host[0] = '\0';
         w->proxy_port = 0;
@@ -238,7 +257,7 @@ static int assign_worker(worker_t *w, int rotate) {
         return -1;
     }
 
-    if (g_proxy_in_use && old_pi < g_proxy_slots_cap) g_proxy_in_use[old_pi] = 0;
+    proxy_use_release(old_pi);
     const proxy_t *p = &g_proxy_pool->proxies[chosen];
     w->proxy_pool_idx = chosen;
     w->proxy_type = p->type;
@@ -246,7 +265,7 @@ static int assign_worker(worker_t *w, int rotate) {
     w->proxy_port = p->port;
     snprintf(w->proxy_user, sizeof(w->proxy_user), "%s", p->user);
     snprintf(w->proxy_pass, sizeof(w->proxy_pass), "%s", p->pass);
-    if (g_proxy_in_use && chosen < g_proxy_slots_cap) g_proxy_in_use[chosen] = 1;
+    proxy_use_acquire(chosen);
     pthread_mutex_unlock(&w->conn_lock);
     pthread_mutex_unlock(&g_proxy_list_mutex);
     return 0;
@@ -579,8 +598,7 @@ static int handle_decline(worker_t *w, const char *dec_ip, const char *reason,
 
     if (!w->direct && g_proxy_pool) {
         pthread_mutex_lock(&g_proxy_list_mutex);
-        if (g_proxy_in_use && old_idx < g_proxy_slots_cap)
-            g_proxy_in_use[old_idx] = 0;
+        proxy_use_release(old_idx);
         for (size_t i = 0; i < g_proxy_pool->count; i++) {
             proxy_t *bp = &g_proxy_pool->proxies[i];
             int same = (banned_host[0] && strcmp(bp->host, banned_host) == 0) ||
@@ -1102,7 +1120,18 @@ static void session_finish(loop_session_t *s, int action) {
         w->connect_fails = 0;
         s->backoff_s = 1;
     } else if (!w->direct) {
-        if (++w->connect_fails >= WORKER_CONNECT_FAIL_THRESHOLD) {
+        /* A gate-proven exit that flaps is still better than a random one:
+         * allow twice the failure streak before abandoning it. */
+        int threshold = WORKER_CONNECT_FAIL_THRESHOLD;
+        pthread_mutex_lock(&g_proxy_list_mutex);
+        pthread_mutex_lock(&w->conn_lock);
+        size_t pi = w->proxy_pool_idx;
+        pthread_mutex_unlock(&w->conn_lock);
+        if (g_proxy_pool && pi < g_proxy_pool->count &&
+            g_proxy_pool->proxies[pi].success > 0)
+            threshold *= 2;
+        pthread_mutex_unlock(&g_proxy_list_mutex);
+        if (++w->connect_fails >= threshold) {
             if (proxy_rotate_for_tunnel(w)) {
                 log_warn("Worker %s (w%d): repeated session failures, "
                          "rotated exit — resetting backoff",
@@ -1923,8 +1952,8 @@ static void maintainer_work(void *arg) {
                 if (!p->alive || p->banned) continue;
                 /* Skip exits currently carrying traffic: a busy proxy looks
                  * slow and would be falsely dropped from the pool. */
-                if (g_proxy_in_use && i < g_proxy_slots_cap &&
-                    g_proxy_in_use[i])
+                if (g_proxy_use_count && i < g_proxy_slots_cap &&
+                    g_proxy_use_count[i])
                     continue;
                 if (proxy_pool_add_ex(&probe, p->type, p->host, p->port,
                                       p->user, p->pass) == 0) picked++;
@@ -2012,8 +2041,8 @@ int workers_run(node_registry_t *reg, proxy_pool_t *pool, int direct,
     g_reg_next_slot_ms = 0;
     g_proxy_pool = pool;
     g_proxy_slots_cap = pool->count ? pool->count : 1;
-    g_proxy_in_use = calloc(g_proxy_slots_cap, sizeof(unsigned char));
-    if (!g_proxy_in_use) {
+    g_proxy_use_count = calloc(g_proxy_slots_cap, sizeof(int));
+    if (!g_proxy_use_count) {
         log_error("Out of memory allocating proxy busy bitmap");
         detach_proxy_pool();
         return 1;
