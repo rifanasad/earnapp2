@@ -1761,22 +1761,28 @@ static void handle_text(tun_t *a, char *text) {
 
     if (strcmp(cmd, "tunnel_init") == 0) {
         buf_t b;
-        if (buf_init(&b, 512) == 0) {
+        if (buf_init(&b, 1024) == 0) {
             if (bputs(&b, "{\"arch\":") == 0 &&
                 bput_json_str(&b, EAPP_ARCH) == 0 &&
                 bputs(&b, ",\"release\":\"debian_12_") == 0 &&
                 bputs(&b, EAPP_ARCH) == 0 &&
-                bputs(&b, "\",\"platform\":\"node\",\"version\":") == 0 &&
+                bputs(&b, "\",\"platform\":\"node\",\"sdk_version\":") == 0 &&
                 bput_json_str(&b, EAPP_VERSION) == 0 &&
-                bputs(&b, ",\"cid\":") == 0 &&
+                bputs(&b, ",\"version\":") == 0 &&
+                bput_json_str(&b, EAPP_VERSION) == 0 &&
+                bputs(&b, ",\"idle\":true,\"confdir\":\"/etc/earnapp\",") == 0 &&
+                bputs(&b, "\"old_cid\":") == 0 &&
+                (a->cid[0] ? bput_json_str(&b, a->cid)
+                           : bputs(&b, "null")) == 0 &&
+                bputs(&b, ",\"dca\":false,\"is_tv\":false,") == 0 &&
+                bputs(&b, "\"cid\":") == 0 &&
                 bput_json_str(&b, a->cid) == 0 &&
-                bputs(&b, ",\"old_cid\":\"\",\"is_tv\":false,\"appid\":") == 0 &&
+                bputs(&b, ",\"appid\":") == 0 &&
                 bput_json_str(&b, EAPP_APPID) == 0 &&
                 bputs(&b, ",\"partnerid\":\"luminati\",\"uuid\":") == 0 &&
                 bput_json_str(&b, a->w->uuid) == 0 &&
-                bputs(&b, ",\"usage\":{},\"consent_ts\":0,"
-                          "\"last_rmt_upd_success\":null,"
-                          "\"vpn_profile_enabled\":false}") == 0)
+                bputs(&b, ",\"ifname\":\"eth0\",\"usage\":{},") == 0 &&
+                bputs(&b, "\"ifs\":[{\"name\":\"eth0\",\"addr\":\"0.0.0.0\"}]}") == 0)
                 send_result(a, is_call, cmd, cookie, b.data);
             buf_free(&b);
         }
@@ -1943,7 +1949,8 @@ static void tun_account_failure(worker_t *w, int direct) {
     if (fails >= 5) {
         int rotated = proxy_rotate_for_tunnel(w);
         if (rotated)
-            log_warn("Worker %s: tunnel keeps failing, rotated exit", w->uuid);
+            log_warn("Worker %s (w%d): tunnel keeps failing, rotated exit",
+                     w->uuid, w->worker_id);
         atomic_store(&w->tunnel_fails, 0);
     }
 }
@@ -1964,7 +1971,8 @@ static int ws_drain_frames(tun_t *a) {
             if (op == 0x8 && pl.len >= 2)
                 code = ((unsigned char)pl.data[0] << 8) |
                        (unsigned char)pl.data[1];
-            log_warn("Worker %s: agent WS close code=%d", a->w->uuid, code);
+            log_warn("Worker %s (w%d): agent WS close code=%d",
+                     a->w->uuid, a->w->worker_id, code);
             buf_free(&pl);
             return -1;
         }
@@ -2074,7 +2082,8 @@ static void *tun_thread(void *arg) {
     }
 
     atomic_store(&w->tunnel_fails, 0);
-    log_info("Worker %s: agent tunnel UP %s:%d (%s)", w->uuid,
+    log_info("Worker %s (w%d): agent tunnel UP %s:%d (%s)", w->uuid,
+             w->worker_id,
              job->host, job->port, sni);
 
     uint64_t started_ms = time_ms();

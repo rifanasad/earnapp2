@@ -1766,6 +1766,13 @@ int proxy_pool_add_ex(proxy_pool_t *pool, proxy_type_t type, const char *host,
         return -1;
     if (!cred_field_clean(user) || !cred_field_clean(pass)) return -1;
     if ((!user || !user[0]) && pass && pass[0]) return -1;
+    /* Dedup by host:port — multiple workers landing on the same flaky exit
+     * wastes pool capacity and causes correlated failures. */
+    for (size_t i = 0; i < pool->count; i++) {
+        const proxy_t *ex = &pool->proxies[i];
+        if (ex->port == port && strcmp(ex->host, host) == 0)
+            return 0; /* already present; caller treats as success */
+    }
     if (pool->count >= pool->capacity) {
         size_t new_cap = pool->capacity ? pool->capacity * 2 : 128;
         if (new_cap > SIZE_MAX / sizeof(proxy_t)) return -1;

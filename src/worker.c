@@ -577,11 +577,12 @@ static int handle_decline(worker_t *w, const char *dec_ip, const char *reason,
         pthread_mutex_unlock(&w->conn_lock);
     }
 
-    log_warn("Worker %s: tunnel_init_decline reason=%s exit_ip=%s banned=%s "
+    log_warn("Worker %s (w%d): tunnel_init_decline reason=%s exit_ip=%s banned=%s "
              "alive=%zu cooldown_ms=%llu next=%s:%u",
-             w->uuid, reason && reason[0] ? reason : "?", dec_ip ? dec_ip : "?",
-             banned_host[0] ? banned_host : "-", alive_count(),
-             (unsigned long long)cooldown_ms, next_host, (unsigned)next_port);
+             w->uuid, w->worker_id, reason && reason[0] ? reason : "?",
+             dec_ip ? dec_ip : "?", banned_host[0] ? banned_host : "-",
+             alive_count(), (unsigned long long)cooldown_ms,
+             next_host, (unsigned)next_port);
     (void)rotated;
     return rotated;
 }
@@ -610,18 +611,32 @@ int worker_session_handle_message(worker_t *w, int opcode, buf_t *payload) {
     if (is_call) {
         if (strcmp(cmd, "tunnel_init") == 0) {
             /* ext_ip is intentionally not verified via an external geo lookup
-             * (reference ADR-0046): the server's gate owns IP quality. */
-            char initmsg[2048];
+             * (reference ADR-0046): the server's gate owns IP quality.
+             * Field set mirrors the official SDK tunnel_init reply (2025
+             * reference): sdk_version, idle, confdir, dca, ifs, old_cid:null. */
+            char initmsg[4096];
+            const char *old_cid_json = "null";
+            char old_cid_buf[256];
+            pthread_mutex_lock(&w->conn_lock);
+            if (w->cid[0]) {
+                snprintf(old_cid_buf, sizeof(old_cid_buf), "\"%s\"", w->cid);
+                old_cid_json = old_cid_buf;
+            }
+            pthread_mutex_unlock(&w->conn_lock);
             int ilen = snprintf(initmsg, sizeof(initmsg),
                 "{\"arch\":\"%s\",\"release\":\"debian_12_%s\",\"platform\":\"node\","
-                "\"version\":\"%s\",\"old_cid\":\"\",\"is_tv\":false,"
+                "\"sdk_version\":\"%s\",\"version\":\"%s\",\"idle\":true,"
+                "\"confdir\":\"/etc/earnapp\",\"old_cid\":%s,\"dca\":false,\"is_tv\":false,"
                 "\"appid\":\"%s\",\"partnerid\":\"luminati\",\"uuid\":\"%s\","
-                "\"ifname\":\"eth0\",\"usage\":{},\"consent_ts\":0,"
-                "\"last_rmt_upd_success\":null,\"vpn_profile_enabled\":false}",
-                EAPP_ARCH, EAPP_ARCH, EAPP_VERSION, EAPP_APPID, w->uuid);
+                "\"ifname\":\"eth0\",\"usage\":{},"
+                "\"ifs\":[{\"name\":\"eth0\",\"addr\":\"0.0.0.0\"}]}",
+                EAPP_ARCH, EAPP_ARCH, EAPP_VERSION, EAPP_VERSION,
+                old_cid_json, EAPP_APPID, w->uuid);
             if (ilen > 0 && ilen < (int)sizeof(initmsg) &&
                 send_ipc_result(w, "tunnel_init", cookie, initmsg) != 0)
                 action = WORKER_SESSION_CLOSE;
+            log_info("Worker %s (w%d): tunnel_init reply sent (old_cid=%s)",
+                     w->uuid, w->worker_id, old_cid_json);
             if (!w->direct) {
                 pthread_mutex_lock(&w->conn_lock);
                 size_t pi = w->proxy_pool_idx;
@@ -633,6 +648,7 @@ int worker_session_handle_message(worker_t *w, int opcode, buf_t *payload) {
             }
         } else if (strcmp(cmd, "cid_set") == 0) {
             handle_cid_set(w, m);
+            log_info("Worker %s (w%d): cid_set received", w->uuid, w->worker_id);
             if (send_ipc_result(w, "cid_set", cookie, "null") != 0)
                 action = WORKER_SESSION_CLOSE;
         } else if (strcmp(cmd, "status_get") == 0) {
@@ -719,8 +735,8 @@ int worker_session_send_heartbeat(worker_t *w) {
     if (worker_send_text(w, frame, (size_t)len) != 0) return -1;
     /* INFO, not DEBUG: this heartbeat is the gate that gets us jobs, so its
      * liveness must be observable in normal logs. */
-    log_info("Worker %s: status_send heartbeat (idle=%d cpu=%.1f mem=%.1f bw=%.1f)",
-             w->uuid, st.idle, st.cpu_usage, st.mem_usage, st.bw);
+    log_info("Worker %s (w%d): status_send heartbeat (idle=%d cpu=%.1f mem=%.1f bw=%.1f)",
+             w->uuid, w->worker_id, st.idle, st.cpu_usage, st.mem_usage, st.bw);
     return 0;
 }
 
@@ -967,7 +983,7 @@ static void session_on_fd(int fd, int events, void *arg) {
 
 static void session_break(loop_session_t *s) {
     if (s->stopped) return;
-    log_warn("Worker %s: connection lost", s->w->uuid);
+    log_warn("Worker %s (w%d): connection lost", s->w->uuid, s->w->worker_id);
     session_finish(s, WORKER_SESSION_CLOSE);
 }
 
@@ -1052,10 +1068,15 @@ static void session_finish(loop_session_t *s, int action) {
         s->backoff_s = 1;
     } else if (!w->direct) {
         if (++w->connect_fails >= WORKER_CONNECT_FAIL_THRESHOLD) {
-            if (proxy_rotate_for_tunnel(w))
-                log_warn("Worker %s: repeated session failures, rotated exit",
-                         w->uuid);
-            w->connect_fails = 0;
+            if (proxy_rotate_for_tunnel(w)) {
+                log_warn("Worker %s (w%d): repeated session failures, "
+                         "rotated exit — resetting backoff",
+                         w->uuid, w->worker_id);
+                /* Fresh exit: reset backoff so the worker reconnects promptly
+                 * instead of sitting in a 30-60s wait on a dead exit. */
+                s->backoff_s = 1;
+                w->connect_fails = 0;
+            }
         }
     }
     uint64_t delay_s = s->backoff_s + (rng_next(&s->rng) % (s->backoff_s + 1));
@@ -1334,8 +1355,8 @@ static void session_dial_done(void *arg, tls_conn_t *conn, dial_result_t result)
     }
     if (result != DIAL_OK || !conn) {
         if (result != DIAL_ERR_CANCELLED && result != DIAL_ERR_SHUTDOWN)
-            log_warn("Worker %s: control connect failed (result=%d)",
-                     s->w->uuid, (int)result);
+            log_warn("Worker %s (w%d): control connect failed (result=%d)",
+                     s->w->uuid, s->w->worker_id, (int)result);
         session_finish(s, WORKER_SESSION_CLOSE);
         return;
     }
@@ -1372,10 +1393,11 @@ static void session_dial_done(void *arg, tls_conn_t *conn, dial_result_t result)
     pthread_mutex_unlock(&w->conn_lock);
 
     if (log_direct) {
-        log_info("Worker %s: connected direct", w->uuid);
+        log_info("Worker %s (w%d): connected direct", w->uuid, w->worker_id);
     } else {
-        log_info("Worker %s: connected via %s://%s:%u", w->uuid,
-                 proxy_type_name((proxy_type_t)log_ptype), log_phost, log_pport);
+        log_info("Worker %s (w%d): connected via %s://%s:%u", w->uuid,
+                 w->worker_id, proxy_type_name((proxy_type_t)log_ptype),
+                 log_phost, log_pport);
     }
 
     /* Feed any post-upgrade bytes the dialer buffered into the parser. */
