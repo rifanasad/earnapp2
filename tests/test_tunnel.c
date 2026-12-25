@@ -49,6 +49,8 @@ static void check_impl(int ok, const char *file, int line, const char *fmt, ...)
  * stubs so it can link without the full worker implementation. */
 int daemon_shutting_down(void) { return 0; }
 int proxy_rotate_for_tunnel(worker_t *w) { (void)w; return 0; }
+void worker_stat_tunnel_up(void) {}
+void worker_stat_tunnel_down(void) {}
 
 /* ===== Local TCP echo target ===== */
 

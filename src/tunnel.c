@@ -1946,7 +1946,9 @@ static void drain_mail(tun_t *a) {
 static void tun_account_failure(worker_t *w, int direct) {
     if (direct || daemon_shutting_down()) return;
     int fails = atomic_fetch_add(&w->tunnel_fails, 1) + 1;
-    if (fails >= 5) {
+    /* Two consecutive agent-edge failures mean this exit cannot carry the
+     * data plane either: leave it promptly instead of burning five attempts. */
+    if (fails >= 2) {
         int rotated = proxy_rotate_for_tunnel(w);
         if (rotated)
             log_warn("Worker %s (w%d): tunnel keeps failing, rotated exit",
@@ -2016,6 +2018,7 @@ static void *tun_thread(void *arg) {
     a->wake_rd = -1;
     a->wake_wr = -1;
     a->last_vfd = 1;
+    int was_up = 0; /* fleet gauge only tracks tunnels that reached UP */
     atomic_init(&a->refs, 1);
     pthread_mutex_init(&a->mail_mu, NULL);
     a->last_ping_ms = time_ms();
@@ -2082,6 +2085,8 @@ static void *tun_thread(void *arg) {
     }
 
     atomic_store(&w->tunnel_fails, 0);
+    worker_stat_tunnel_up();
+    was_up = 1;
     log_info("Worker %s (w%d): agent tunnel UP %s:%d (%s)", w->uuid,
              w->worker_id,
              job->host, job->port, sni);
@@ -2229,6 +2234,7 @@ cleanup:
     }
     if (a->conn) { tls_close(a->conn); a->conn = NULL; }
     if (a->ctx) { tls_ctx_free(a->ctx); a->ctx = NULL; }
+    if (was_up) worker_stat_tunnel_down();
     log_info("Worker %s: agent tunnel down %s:%d", w->uuid, job->host, job->port);
 
 done_early:

@@ -41,6 +41,20 @@ static volatile sig_atomic_t g_shutdown = 0;
 
 static proxy_pool_t *g_proxy_pool = NULL;
 static size_t g_alive_count = 0;   /* stored atomically, computed under lock */
+
+/* Fleet telemetry window counters (exchanged to zero by the 60s summary). */
+static atomic_long g_st_connects, g_st_dialfails, g_st_df_tls, g_st_df_timeout;
+static atomic_long g_st_declines, g_st_cidset, g_st_heartbeats, g_st_rotations;
+static atomic_long g_st_tunnels_up;
+static atomic_int g_st_connected, g_st_tunnels;
+
+void worker_stat_tunnel_up(void) {
+    atomic_fetch_add(&g_st_tunnels_up, 1);
+    atomic_fetch_add(&g_st_tunnels, 1);
+}
+void worker_stat_tunnel_down(void) {
+    atomic_fetch_sub(&g_st_tunnels, 1);
+}
 static unsigned char *g_proxy_in_use = NULL;
 static size_t g_proxy_slots_cap = 0;
 static pthread_mutex_t g_proxy_list_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -250,6 +264,7 @@ int proxy_rotate_for_tunnel(worker_t *w) {
     pthread_mutex_lock(&w->conn_lock);
     size_t after = w->proxy_pool_idx;
     pthread_mutex_unlock(&w->conn_lock);
+    if (after != before) atomic_fetch_add(&g_st_rotations, 1);
     return after != before;
 }
 
@@ -545,6 +560,7 @@ static int handle_connect_cmd(worker_t *w, int is_call, long cookie, json_value_
 
 static void handle_cid_set(worker_t *w, json_value_t *m) {
     const char *new_cid = json_get_string(m, "cid");
+    atomic_fetch_add(&g_st_cidset, 1);
     pthread_mutex_lock(&w->conn_lock);
     if (new_cid) snprintf(w->cid, sizeof(w->cid), "%s", new_cid);
     else w->cid[0] = '\0';
@@ -553,6 +569,7 @@ static void handle_cid_set(worker_t *w, json_value_t *m) {
 
 static int handle_decline(worker_t *w, const char *dec_ip, const char *reason,
                           uint64_t cooldown_ms) {
+    atomic_fetch_add(&g_st_declines, 1);
     char banned_host[EAPP_MAX_HOSTNAME] = {0};
     size_t old_idx = (size_t)-1;
     pthread_mutex_lock(&w->conn_lock);
@@ -748,6 +765,7 @@ int worker_session_send_heartbeat(worker_t *w) {
         "{\"type\":\"ipc_post\",\"cmd\":\"status_send\",\"cookie\":0,\"msg\":%s}", body);
     if (len <= 0 || len >= (int)sizeof(frame)) return -1;
     if (worker_send_text(w, frame, (size_t)len) != 0) return -1;
+    atomic_fetch_add(&g_st_heartbeats, 1);
     /* INFO, not DEBUG: this heartbeat is the gate that gets us jobs, so its
      * liveness must be observable in normal logs. */
     log_info("Worker %s (w%d): status_send heartbeat (idle=%d cpu=%.1f mem=%.1f bw=%.1f)",
@@ -1006,6 +1024,7 @@ static void session_break(loop_session_t *s) {
 /* ---- teardown / reconnect policy ---- */
 
 static void session_teardown_conn(loop_session_t *s) {
+    if (s->connected) atomic_fetch_sub(&g_st_connected, 1);
     session_unreg_fd(s);
     s->want_write = 0;
     if (s->dial) { dial_cancel(s->dial); s->dial = NULL; }
@@ -1372,23 +1391,47 @@ static void session_dial_done(void *arg, tls_conn_t *conn, dial_result_t result)
     }
     if (result != DIAL_OK || !conn) {
         if (result != DIAL_ERR_CANCELLED && result != DIAL_ERR_SHUTDOWN) {
-            log_warn("Worker %s (w%d): control connect failed (result=%d)",
-                     s->w->uuid, s->w->worker_id, (int)result);
             /* Accumulate per-exit dial failure so assignment deprioritizes
              * exits that keep failing TLS/timeout for this worker. */
             pthread_mutex_lock(&g_proxy_list_mutex);
             if (g_proxy_pool && s->dial_proxy_idx < g_proxy_pool->count)
                 g_proxy_pool->proxies[s->dial_proxy_idx].dial_fails++;
             pthread_mutex_unlock(&g_proxy_list_mutex);
+            atomic_fetch_add(&g_st_dialfails, 1);
+            if (result == 4) atomic_fetch_add(&g_st_df_tls, 1);
+            else if (result == 6) atomic_fetch_add(&g_st_df_timeout, 1);
+            /* Repeat of the same exit+result class logs at DEBUG only: the
+             * 60s fleet summary carries the counts, the live log keeps the
+             * first occurrence per exit/result for diagnosis. */
+            int repeat;
+            pthread_mutex_lock(&s->w->conn_lock);
+            repeat = (s->w->last_fail_idx == s->dial_proxy_idx &&
+                      s->w->last_fail_result == (int)result);
+            if (!repeat) {
+                s->w->last_fail_idx = s->dial_proxy_idx;
+                s->w->last_fail_result = (int)result;
+            }
+            pthread_mutex_unlock(&s->w->conn_lock);
+            if (repeat)
+                log_debug("Worker %s (w%d): control connect failed (result=%d)",
+                          s->w->uuid, s->w->worker_id, (int)result);
+            else
+                log_warn("Worker %s (w%d): control connect failed (result=%d)",
+                         s->w->uuid, s->w->worker_id, (int)result);
         }
         session_finish(s, WORKER_SESSION_CLOSE);
         return;
     }
-    /* Reachable exit: clear its dial-failure streak. */
+    /* Reachable exit: clear its dial-failure streak and the log dedup state. */
     pthread_mutex_lock(&g_proxy_list_mutex);
     if (g_proxy_pool && s->dial_proxy_idx < g_proxy_pool->count)
         g_proxy_pool->proxies[s->dial_proxy_idx].dial_fails = 0;
     pthread_mutex_unlock(&g_proxy_list_mutex);
+    pthread_mutex_lock(&s->w->conn_lock);
+    s->w->last_fail_idx = (size_t)-1;
+    pthread_mutex_unlock(&s->w->conn_lock);
+    atomic_fetch_add(&g_st_connects, 1);
+    atomic_fetch_add(&g_st_connected, 1);
 
     worker_t *w = s->w;
     s->conn = conn;
@@ -1677,6 +1720,39 @@ static void worker_supervisor_cb(void *arg) {
         pthread_mutex_unlock(&w->conn_lock);
     }
     pthread_mutex_unlock(&g_workers_mutex);
+}
+
+/* ===== Fleet summary (60s telemetry line) =====
+ * One INFO line per minute: live gauges plus per-window counters. Keeps the
+ * live log readable (dial-failure repeats log at DEBUG) and makes the
+ * success/failure ratio observable without downloading artifacts. */
+static void fleet_summary_cb(void *arg) {
+    (void)arg;
+    long connects = atomic_exchange(&g_st_connects, 0);
+    long dfails  = atomic_exchange(&g_st_dialfails, 0);
+    long tls     = atomic_exchange(&g_st_df_tls, 0);
+    long tmo     = atomic_exchange(&g_st_df_timeout, 0);
+    long dec     = atomic_exchange(&g_st_declines, 0);
+    long cid     = atomic_exchange(&g_st_cidset, 0);
+    long beats   = atomic_exchange(&g_st_heartbeats, 0);
+    long tup     = atomic_exchange(&g_st_tunnels_up, 0);
+    long rot     = atomic_exchange(&g_st_rotations, 0);
+    int conn = atomic_load(&g_st_connected);
+    int tun  = atomic_load(&g_st_tunnels);
+    size_t proven = 0;
+    pthread_mutex_lock(&g_proxy_list_mutex);
+    if (g_proxy_pool) {
+        for (size_t i = 0; i < g_proxy_pool->count; i++) {
+            const proxy_t *p = &g_proxy_pool->proxies[i];
+            if (p->alive && !p->banned && p->success > 0) proven++;
+        }
+    }
+    pthread_mutex_unlock(&g_proxy_list_mutex);
+    log_info("fleet: online=%d tunnels=%d alive=%zu proven=%zu | last 60s: "
+             "connects=%ld dial_fails=%ld (tls=%ld timeout=%ld) declines=%ld "
+             "cid_set=%ld heartbeats=%ld tunnels_up=%ld rotations=%ld",
+             conn, tun, alive_count(), proven, connects, dfails, tls, tmo,
+             dec, cid, beats, tup, rot);
 }
 
 /* ===== Pool maintainer =====
@@ -2017,6 +2093,8 @@ int workers_run(node_registry_t *reg, proxy_pool_t *pool, int direct,
                          worker_supervisor_cb, NULL);
     if (!supervisor_timer)
         log_warn("Failed to arm supervisor timer");
+
+    loop_timer_every(loop, 60000, fleet_summary_cb, NULL);
 
     sd_notify("READY=1\nSTATUS=workers running");
     log_info("Starting %d workers%s on one event loop", wi,

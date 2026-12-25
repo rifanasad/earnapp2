@@ -859,6 +859,8 @@ typedef struct worker {
 
     int connect_fails;
     atomic_int tunnel_fails;   /* consecutive agent-tunnel connect failures */
+    size_t last_fail_idx;      /* exit of the last logged dial failure */
+    int last_fail_result;      /* result class of that failure (dedup log) */
     int registered;            /* control-plane registration succeeded for this worker */
 
     char cid[EAPP_MAX_CID];
@@ -928,6 +930,9 @@ void tunnel_set_allow_loopback(int allow);
  * called by tunnel.c after repeated agent-tunnel failures. Returns 1 when the
  * worker's exit was rotated, 0 when it was kept (no alternative candidate). */
 int proxy_rotate_for_tunnel(worker_t *w);
+/* Fleet telemetry counters fed by the data plane (tunnel.c). */
+void worker_stat_tunnel_up(void);
+void worker_stat_tunnel_down(void);
 
 /* Set when the daemon should stop (signal or service stop). */
 int daemon_shutting_down(void);
