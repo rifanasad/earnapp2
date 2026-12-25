@@ -1647,3 +1647,175 @@ int http_get_plain(const char *host, const char *path, char *out, size_t outsz,
     buf_free(&resp);
     return hdr_status == 200 ? 0 : -1;
 }
+
+/* ===== Deadline-bounded HTTPS GET (small lookup APIs) ===== */
+
+static short tls_wait_events_to_poll(int wait_events) {
+    short ev = 0;
+    if (wait_events & LOOP_READ) ev |= POLLIN;
+    if (wait_events & LOOP_WRITE) ev |= POLLOUT;
+    return ev ? ev : POLLIN;
+}
+
+int https_get_deadline(const char *host, uint16_t port, const char *path,
+                       buf_t *out, uint64_t deadline_ms) {
+    if (!host || !host[0] || port == 0 || !path || !path[0] || !out) return -1;
+    if (daemon_shutting_down()) return -1;
+    uint64_t now = time_ms();
+    if (deadline_ms && now >= deadline_ms) return -1;
+    if (!deadline_ms) deadline_ms = now + 15000ULL;
+
+    uint64_t remain = deadline_ms - now;
+    int conn_sec = (int)((remain + 999ULL) / 1000ULL);
+    if (conn_sec > 10) conn_sec = 10;
+    if (conn_sec < 1) conn_sec = 1;
+    int sock = tcp_connect_host(host, port, conn_sec);
+    if (sock < 0) return -1;
+
+    tls_ctx_t *ctx = tls_ctx_create(1, 1);
+    if (!ctx) { close(sock); return -1; }
+    tls_conn_t *conn = tls_attach_socket_async(ctx, sock, host);
+    if (!conn) { tls_ctx_free(ctx); return -1; }
+
+    int rc = -1, hs = 0;
+    for (;;) {
+        if (daemon_shutting_down() || time_ms() >= deadline_ms) break;
+        int wait_events = 0;
+        hs = tls_handshake_step(conn, &wait_events);
+        if (hs < 0) break;
+        if (hs == 1) break;
+        now = time_ms();
+        if (now >= deadline_ms) break;
+        short ev = tls_wait_events_to_poll(wait_events);
+        if (wait_fd(tls_poll_fd(conn), ev, (int)(deadline_ms - now)) <= 0) break;
+    }
+    if (hs != 1 || !tls_conn_verify(ctx, conn, host)) goto done;
+
+    {
+        buf_t req;
+        if (buf_init(&req, 512) != 0) goto done;
+        char host_hdr[300];
+        if (port == 443)
+            snprintf(host_hdr, sizeof(host_hdr), "%s", host);
+        else
+            snprintf(host_hdr, sizeof(host_hdr), "%s:%u", host, (unsigned)port);
+        int built = 0;
+        if (buf_append_str(&req, "GET ") == 0 &&
+            buf_append_str(&req, path) == 0 &&
+            buf_append_str(&req, " HTTP/1.1\r\nHost: ") == 0 &&
+            buf_append_str(&req, host_hdr) == 0 &&
+            buf_append_str(&req, "\r\nUser-Agent: earnapp-proxy/1.0"
+                                 "\r\nAccept: application/json"
+                                 "\r\nConnection: close\r\n\r\n") == 0)
+            built = 1;
+        size_t req_len = req.len;
+        size_t off = 0;
+        while (built && off < req_len) {
+            if (daemon_shutting_down() || time_ms() >= deadline_ms) break;
+            int w = 0;
+            int n = tls_write_events(conn, req.data + off, req_len - off, &w);
+            if (n < 0) break;
+            if (n > 0) { off += (size_t)n; continue; }
+            now = time_ms();
+            if (now >= deadline_ms) break;
+            short ev = tls_wait_events_to_poll(w);
+            if (wait_fd(tls_poll_fd(conn), ev, (int)(deadline_ms - now)) <= 0) break;
+        }
+        buf_free(&req);
+        if (!built || off != req_len) goto done;
+    }
+
+    {
+        buf_t raw;
+        if (buf_init(&raw, 1024) != 0) goto done;
+        const size_t raw_cap = 256u * 1024u;
+        int read_done = 0, err = 0, pending_spins = 0;
+        for (;;) {
+            if (daemon_shutting_down() || time_ms() >= deadline_ms) break;
+            char tmp[4096];
+            int w = 0;
+            int n = tls_read_events(conn, tmp, sizeof(tmp), &w);
+            if (n > 0) {
+                if (raw.len + (size_t)n > raw_cap ||
+                    buf_append(&raw, tmp, (size_t)n) != 0) {
+                    err = 1;
+                    break;
+                }
+                pending_spins = 0;
+                char *he = memmem(raw.data, raw.len, "\r\n\r\n", 4);
+                if (he) {
+                    size_t hlen = (size_t)(he - raw.data) + 4;
+                    int chunked = 0, has_cl = 0;
+                    size_t cl = 0;
+                    http_headers_framing(raw.data, hlen, &chunked, &has_cl, &cl);
+                    size_t blen = raw.len - hlen;
+                    if (chunked) {
+                        int st = http_chunked_state(raw.data + hlen, blen);
+                        if (st == 1) break;
+                        if (st < 0) { err = 1; break; }
+                    } else if (has_cl && blen >= cl) {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if (n < 0) { read_done = 1; break; }
+            if (SSL_pending(conn->ssl) > 0 && pending_spins < 4) {
+                pending_spins++;
+                continue;
+            }
+            pending_spins = 0;
+            now = time_ms();
+            if (now >= deadline_ms) break;
+            short ev = tls_wait_events_to_poll(w);
+            if (wait_fd(tls_poll_fd(conn), ev, (int)(deadline_ms - now)) <= 0) break;
+        }
+        if (!err && raw.len > 0) {
+            char *he = memmem(raw.data, raw.len, "\r\n\r\n", 4);
+            if (he) {
+                size_t hlen = (size_t)(he - raw.data) + 4;
+                char *line_end = memmem(raw.data, hlen, "\r\n", 2);
+                long status = -1;
+                if (line_end && hlen >= 5 && strncmp(raw.data, "HTTP/", 5) == 0) {
+                    char *sp = memchr(raw.data, ' ',
+                                      (size_t)(line_end - raw.data));
+                    if (sp) {
+                        char *endp = NULL;
+                        status = strtol(sp + 1, &endp, 10);
+                        if (endp == sp + 1) status = -1;
+                    }
+                }
+                if (status == 200) {
+                    int chunked = 0, has_cl = 0;
+                    size_t cl = 0;
+                    http_headers_framing(raw.data, hlen, &chunked, &has_cl, &cl);
+                    size_t blen = raw.len - hlen;
+                    if (chunked) {
+                        if (http_chunked_state(raw.data + hlen, blen) == 1 &&
+                            http_decode_chunked(raw.data + hlen, blen, out) == 0)
+                            rc = 0;
+                    } else if (has_cl) {
+                        if (blen >= cl &&
+                            buf_append(out, raw.data + hlen, cl) == 0)
+                            rc = 0;
+                    } else if (read_done) {
+                        if (buf_append(out, raw.data + hlen, blen) == 0)
+                            rc = 0;
+                    }
+                } else if (status > 0) {
+                    /* A well-formed non-200 status is a definite answer from
+                     * the provider (e.g. 404 unknown IP), not a transport
+                     * failure; report it distinctly so callers can tell the
+                     * two apart without tripping their circuit breaker. */
+                    rc = 1;
+                }
+            }
+        }
+        buf_free(&raw);
+    }
+
+done:
+    tls_close(conn);
+    tls_ctx_free(ctx);
+    return rc;
+}

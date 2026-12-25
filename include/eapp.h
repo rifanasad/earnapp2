@@ -414,6 +414,14 @@ void http_resp_free(http_resp_t *resp);
  * (NUL-terminated) on HTTP 200. Returns 0 on success. */
 int http_get_plain(const char *host, const char *path, char *out, size_t outsz,
                    int timeout_sec);
+/* Deadline-bounded HTTPS GET for small lookup responses. Connects to host:port
+ * with verified TLS (CA + hostname + local SPKI pins), sends Connection: close
+ * and appends the HTTP/1.x 200 body (chunked decoded) to out. Returns 0 on
+ * HTTP 200 with a complete body, 1 when the peer answered with another
+ * well-formed HTTP status, -1 on timeout, connection/TLS error or malformed
+ * response. */
+int https_get_deadline(const char *host, uint16_t port, const char *path,
+                       buf_t *out, uint64_t deadline_ms);
 
 /* WebSocket framing. Opcodes 0x1 text, 0x2 binary, 0x8 close, 0x9 ping, 0xA pong.
  * Returns: 1 complete message (fragments reassembled; ping/pong handled
@@ -685,8 +693,17 @@ int  proxy_pool_test_all(proxy_pool_t *pool, int workers, int timeout_sec,
 int  proxy_pool_filter_countries(proxy_pool_t *pool);
 /* Same geo filter with an absolute CLOCK_MONOTONIC deadline (0 = none). When a
  * bounded pass times out, any alive proxy not positively verified is marked
- * dead so unverified exits are never returned as usable. */
+ * dead so unverified exits are never returned as usable. In allow-list mode an
+ * exit whose provider metadata already matched the allow-list (geo_ok) is
+ * retained when the geo lookup itself is unavailable; if the lookup yields no
+ * verdict at all the alive pool is kept as a last resort rather than emptied. */
 int  proxy_pool_filter_countries_deadline(proxy_pool_t *pool, uint64_t deadline_ms);
+/* Test seam: replaces the geo country resolver (ip-api batch + HTTPS provider
+ * fallback) so tests exercise filtering decisions without network access.
+ * Passing NULL restores the real resolver. */
+typedef int (*proxy_geo_resolver_fn)(const char *const *ips, size_t count,
+                                     char (*cc_out)[3], uint64_t deadline_ms);
+void proxy_set_geo_resolver_test_hook(proxy_geo_resolver_fn fn);
 int  proxy_pool_rank_and_save(proxy_pool_t *pool, int keep_max);
 /* Bootstrap the pool from providers when proxies.txt is empty/missing: fetch
  * API sources (including country-scoped JSON lists when an allow-list is set)

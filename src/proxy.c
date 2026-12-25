@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <time.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <ctype.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -24,19 +25,6 @@
 #include <openssl/rand.h>
 
 /* ===== Shutdown-aware waiting ===== */
-
-/* Sleep up to ms in short slices; returns 1 when the daemon is stopping so
- * long pool maintenance walks can bail out promptly. */
-static int proxy_sleep_ms(uint64_t ms) {
-    uint64_t deadline = time_ms() + ms;
-    for (;;) {
-        if (daemon_shutting_down()) return 1;
-        uint64_t now = time_ms();
-        if (now >= deadline) return 0;
-        uint64_t left = deadline - now;
-        sleep_ms((long)(left > 100 ? 100 : left));
-    }
-}
 
 /* Wait for socket readiness until an absolute deadline, polling in short
  * slices and aborting on shutdown. Returns 1 ready, 0 timeout, -1 error. */
@@ -582,11 +570,21 @@ static int api_add_items(proxy_pool_t *pool, pthread_mutex_t *mutex,
         /* EarnApp suspends whole regions: no point validating an exit IP from
          * a country where the product is unavailable or restricted. */
         if (cc && cc[0] && proxy_country_blocked(cc)) continue;
+        char norm_cc[3];
+        int have_cc = cc && cc[0] &&
+                      proxy_validate_country(cc, norm_cc) == 0;
 
         pthread_mutex_lock(mutex);
         int rc = proxy_pool_add_ex(pool, type, host, port, user, pass);
+        if (rc == 0) {
+            (*added)++;
+            /* Remember provider-supplied country metadata as a soft verdict:
+             * the geo filter still asks the lookup API when reachable, but an
+             * API outage can fall back to this instead of emptying the pool. */
+            if (have_cc && !proxy_country_blocked(norm_cc))
+                pool->proxies[pool->count - 1].geo_ok = 1;
+        }
         pthread_mutex_unlock(mutex);
-        if (rc == 0) (*added)++;
     }
     return 0;
 }
@@ -737,8 +735,10 @@ static int proxy_pool_fetch_api_sources_until(proxy_pool_t *pool,
             for (size_t j = 0; j < tasks[i].pool.count; j++) {
                 proxy_t *p = &tasks[i].pool.proxies[j];
                 if (proxy_pool_add_ex(pool, p->type, p->host, p->port,
-                                      p->user, p->pass) == 0)
+                                      p->user, p->pass) == 0) {
+                    pool->proxies[pool->count - 1].geo_ok = p->geo_ok;
                     total++;
+                }
             }
         }
         proxy_pool_free(&tasks[i].pool);
@@ -926,12 +926,20 @@ static int probe_one_type(const proxy_t *proxy, proxy_type_t type,
     return 1;
 }
 
-static int test_proxy_single(proxy_t *proxy, int timeout_sec) {
+static int test_proxy_single(proxy_t *proxy, int timeout_sec,
+                             uint64_t deadline_ms) {
     if (!proxy || !proxy_host_valid(proxy->host) || proxy->port == 0) return 0;
     proxy_type_t cands[3];
     int nc = probe_candidates(proxy->type, cands);
     for (int i = 0; i < nc; i++) {
         if (daemon_shutting_down()) return 0;
+        if (deadline_ms) {
+            uint64_t now = time_ms();
+            if (now >= deadline_ms) return 0;
+            uint64_t rem_sec = (deadline_ms - now + 999ULL) / 1000ULL;
+            if (rem_sec < 1) rem_sec = 1;
+            if (rem_sec < (uint64_t)timeout_sec) timeout_sec = (int)rem_sec;
+        }
         if (probe_one_type(proxy, cands[i], timeout_sec)) {
             if (proxy->type != cands[i]) {
                 log_info("Proxy %s:%u validated as %s (metadata said %s)",
@@ -965,7 +973,7 @@ static void *test_worker(void *arg) {
         }
         proxy_t *p = &args->pool->proxies[i];
         uint64_t start = time_ms();
-        int alive = test_proxy_single(p, timeout_sec);
+        int alive = test_proxy_single(p, timeout_sec, args->deadline_ms);
         uint64_t elapsed = time_ms() - start;
         
         pthread_mutex_lock(args->mutex);
@@ -1064,15 +1072,25 @@ static int http_status_ok(const char *resp) {
 
 /* Plain-HTTP POST with a JSON body (ip-api batch endpoint is HTTP only).
  * deadline_ms (0 = none) caps DNS/connect/write/read waits so a bootstrap or
- * refill walk can stop at its overall wall-clock budget. */
+ * refill walk can stop at its overall wall-clock budget. The individual
+ * connect/I/O caps stay short so a blackholed host falls through quickly to
+ * the HTTPS geo provider chain instead of eating the whole geo budget. */
+#define GEO_POST_CONNECT_MAX_MS 3500ULL
+#define GEO_POST_IO_MAX_MS 7000ULL
+
 static int http_post_simple(const char *host, const char *path, const char *body,
                             char *out, size_t outsz, uint64_t deadline_ms) {
     if (!host || !path || !body || !out || outsz < 2) return -1;
     if (daemon_shutting_down()) return -1;
     if (deadline_ms && time_ms() >= deadline_ms) return -1;
+    int dns_ms = 4000;
+    if (deadline_ms) {
+        uint64_t rem = deadline_ms - time_ms();
+        if (rem < (uint64_t)dns_ms) dns_ms = rem > 0 ? (int)rem : 1;
+    }
     dns_addr_t resolved[4];
     int rn = dns_resolve_addrs(host, "80", AF_INET, SOCK_STREAM, resolved, 4,
-                               5000, 0);
+                               dns_ms, 0);
     if (rn <= 0) {
         log_warn("http_post_simple: resolve(%s) failed errno=%d", host, errno);
         return -1;
@@ -1098,7 +1116,7 @@ static int http_post_simple(const char *host, const char *path, const char *body
         close(sock); return -1;
     }
     if (cres != 0) {
-        uint64_t deadline = time_ms() + 10000ULL;
+        uint64_t deadline = time_ms() + GEO_POST_CONNECT_MAX_MS;
         if (deadline_ms && deadline_ms < deadline) deadline = deadline_ms;
         int connected = 0;
         for (;;) {
@@ -1113,7 +1131,8 @@ static int http_post_simple(const char *host, const char *path, const char *body
         if (!connected ||
             getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_error, &slen) != 0 ||
             so_error != 0) {
-            log_warn("http_post_simple: connect(%s) failed errno=%d", host, so_error);
+            log_warn("http_post_simple: connect(%s) failed errno=%d%s", host,
+                     so_error, connected ? "" : " (timeout)");
             close(sock); return -1;
         }
     }
@@ -1128,7 +1147,7 @@ static int http_post_simple(const char *host, const char *path, const char *body
         "User-Agent: earnapp-proxy/1.0\r\n"
         "\r\n%s", path, host, strlen(body), body);
     if (rl <= 0 || rl >= (int)sizeof(req)) { close(sock); return -1; }
-    uint64_t io_deadline = time_ms() + 10000ULL;
+    uint64_t io_deadline = time_ms() + GEO_POST_IO_MAX_MS;
     if (deadline_ms && deadline_ms < io_deadline) io_deadline = deadline_ms;
     size_t sent = 0;
     while (sent < (size_t)rl) {
@@ -1190,13 +1209,282 @@ static int http_post_simple(const char *host, const char *path, const char *body
     return 0;
 }
 
+/* ===== Geo country resolution (ip-api batch + HTTPS provider fallback) ===== */
+
+#define GEO_IPAPI_MAX_REQUEST_MS 8000ULL
+#define GEO_HTTPS_REQ_MAX_MS     3500ULL
+#define GEO_HTTPS_WORKERS        24
+#define GEO_PROVIDER_COUNT       5
+#define GEO_PROVIDER_FAIL_LIMIT  3
+
+typedef struct {
+    const char *host;
+    const char *path_fmt;   /* single %s slot for the IP literal */
+    const char *field;      /* JSON country field in the response */
+    int require_success;    /* ipwho.is: ignore success=false payloads */
+} geo_provider_t;
+
+static const geo_provider_t g_geo_providers[GEO_PROVIDER_COUNT] = {
+    { "get.geojs.io", "/v1/ip/country/%s.json", "country", 0 },
+    { "ipwho.is", "/%s", "country_code", 1 },
+    { "api.country.is", "/%s", "country", 0 },
+    { "ipinfo.io", "/%s/json", "country", 0 },
+    { "api.iplocation.net", "/?ip=%s", "country_code2", 0 },
+};
+
+static proxy_geo_resolver_fn g_geo_test_hook;
+
+void proxy_set_geo_resolver_test_hook(proxy_geo_resolver_fn fn) {
+    g_geo_test_hook = fn;
+}
+
+/* Normalize a provider country value into cc_out; 1 when it is a valid ISO
+ * alpha-2 code, 0 otherwise. */
+static int geo_parse_country(const char *raw, char cc_out[3]) {
+    char norm[3];
+    if (!raw || proxy_validate_country(raw, norm) != 0) return 0;
+    memcpy(cc_out, norm, 3);
+    return 1;
+}
+
+/* ip-api batch lookup for up to 100 IPs. Fills cc_out entries on success and
+ * returns how many were filled, or -1 when the endpoint is unusable (network
+ * error, non-200, parse failure) so the caller can skip it for the rest of the
+ * pass and rely on the HTTPS provider chain. */
+static int geo_ipapi_batch(const char *const *ips, char (*cc_out)[3],
+                           size_t ip_count, uint64_t deadline_ms) {
+    if (ip_count == 0) return 0;
+    if (ip_count > 100) ip_count = 100;
+    char body[256 * 100 + 16];
+    int bl = snprintf(body, sizeof(body), "[");
+    if (bl <= 0) return -1;
+    size_t off = (size_t)bl;
+    for (size_t k = 0; k < ip_count; k++) {
+        int n = snprintf(body + off, sizeof(body) - off, "%s\"%s\"",
+                         k ? "," : "", ips[k]);
+        if (n <= 0 || (size_t)n >= sizeof(body) - off) return -1;
+        off += (size_t)n;
+    }
+    bl = snprintf(body + off, sizeof(body) - off, "]");
+    if (bl <= 0 || (size_t)bl >= sizeof(body) - off) return -1;
+
+    uint64_t req_deadline = time_ms() + GEO_IPAPI_MAX_REQUEST_MS;
+    if (deadline_ms && deadline_ms < req_deadline) req_deadline = deadline_ms;
+    char *resp = malloc(32768);
+    if (!resp) return -1;
+    int rc = http_post_simple("ip-api.com",
+                              "/batch?fields=query,countryCode",
+                              body, resp, 32768, req_deadline);
+    if (rc != 0) {
+        free(resp);
+        return -1;
+    }
+    json_value_t *root = json_parse(resp);
+    free(resp);
+    if (!root || root->type != JSON_ARRAY) {
+        json_free(root);
+        return -1;
+    }
+    int filled = 0;
+    for (size_t k = 0; k < json_array_size(root); k++) {
+        json_value_t *it = json_array_get(root, k);
+        const char *q = json_get_string(it, "query");
+        if (!q) continue;
+        char cc[3];
+        if (!geo_parse_country(json_get_string(it, "countryCode"), cc))
+            continue;
+        for (size_t m = 0; m < ip_count; m++) {
+            if (strcmp(ips[m], q) != 0) continue;
+            if (!cc_out[m][0]) {
+                memcpy(cc_out[m], cc, 3);
+                filled++;
+            }
+            break;
+        }
+    }
+    json_free(root);
+    return filled;
+}
+
+/* One single-IP HTTPS lookup against provider p. Returns 1 when a valid
+ * country was parsed, 0 when the provider answered but had no usable country
+ * for this IP (try the next provider), -1 on transport/HTTP/parse failure
+ * (counts toward the provider circuit breaker). */
+static int geo_https_lookup(const geo_provider_t *p, const char *ip,
+                            char cc_out[3], uint64_t deadline_ms) {
+    char path[128];
+    int n = snprintf(path, sizeof(path), p->path_fmt, ip);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return -1;
+
+    uint64_t req_deadline = time_ms() + GEO_HTTPS_REQ_MAX_MS;
+    if (deadline_ms && deadline_ms < req_deadline) req_deadline = deadline_ms;
+    buf_t body;
+    if (buf_init(&body, 512) != 0) return -1;
+    int rc = https_get_deadline(p->host, 443, path, &body, req_deadline);
+    if (rc != 0) {
+        buf_free(&body);
+        /* rc == 1: provider answered with a non-200 status (e.g. 404 for an
+         * IP it does not know) — move on to the next provider without
+         * penalising this one's circuit breaker. */
+        return rc == 1 ? 0 : -1;
+    }
+    json_value_t *root = json_parse(body.data ? body.data : "");
+    buf_free(&body);
+    if (!root || root->type != JSON_OBJECT) {
+        json_free(root);
+        return -1;
+    }
+    if (p->require_success && !json_get_bool(root, "success")) {
+        json_free(root);
+        return 0;
+    }
+    int got = geo_parse_country(json_get_string(root, p->field), cc_out);
+    json_free(root);
+    return got ? 1 : 0;
+}
+
+typedef struct {
+    const char *const *ips;
+    char (*cc_out)[3];
+    size_t count;
+    uint64_t deadline_ms;
+    atomic_size_t next;
+    atomic_int fail[GEO_PROVIDER_COUNT];
+    atomic_int disabled[GEO_PROVIDER_COUNT];
+} geo_https_ctx_t;
+
+static void *geo_https_worker(void *arg) {
+    geo_https_ctx_t *ctx = (geo_https_ctx_t *)arg;
+    for (;;) {
+        if (daemon_shutting_down()) break;
+        if (ctx->deadline_ms && time_ms() >= ctx->deadline_ms) break;
+        size_t i = atomic_fetch_add(&ctx->next, 1);
+        if (i >= ctx->count) break;
+        for (int p = 0; p < GEO_PROVIDER_COUNT; p++) {
+            if (daemon_shutting_down()) break;
+            if (ctx->deadline_ms && time_ms() >= ctx->deadline_ms) break;
+            if (atomic_load(&ctx->disabled[p])) continue;
+            int r = geo_https_lookup(&g_geo_providers[p], ctx->ips[i],
+                                     ctx->cc_out[i], ctx->deadline_ms);
+            if (r == 1) {
+                atomic_store(&ctx->fail[p], 0);
+                break;
+            }
+            if (r < 0 &&
+                atomic_fetch_add(&ctx->fail[p], 1) + 1 >= GEO_PROVIDER_FAIL_LIMIT)
+                atomic_store(&ctx->disabled[p], 1);
+        }
+    }
+    return NULL;
+}
+
+/* Resolve country codes for count IPs through the HTTPS provider chain using a
+ * bounded worker pool. Stores "" for unresolved entries and returns how many
+ * entries were filled. */
+static int geo_https_resolve(const char *const *ips, size_t count,
+                             char (*cc_out)[3], uint64_t deadline_ms) {
+    if (!ips || !cc_out || count == 0) return 0;
+    memset(cc_out, 0, count * sizeof(*cc_out));
+    if (daemon_shutting_down()) return 0;
+    if (deadline_ms && time_ms() >= deadline_ms) return 0;
+
+    geo_https_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.ips = ips;
+    ctx.cc_out = cc_out;
+    ctx.count = count;
+    ctx.deadline_ms = deadline_ms;
+    atomic_init(&ctx.next, 0);
+    for (int p = 0; p < GEO_PROVIDER_COUNT; p++) {
+        atomic_init(&ctx.fail[p], 0);
+        atomic_init(&ctx.disabled[p], 0);
+    }
+
+    size_t nthreads = count < GEO_HTTPS_WORKERS ? count : GEO_HTTPS_WORKERS;
+    pthread_t threads[GEO_HTTPS_WORKERS];
+    size_t started = 0;
+    for (size_t t = 0; t < nthreads; t++) {
+        if (pthread_create(&threads[started], NULL, geo_https_worker, &ctx) == 0) {
+            started++;
+        } else if (started == 0) {
+            geo_https_worker(&ctx);
+            break;
+        } else {
+            break;
+        }
+    }
+    for (size_t t = 0; t < started; t++)
+        pthread_join(threads[t], NULL);
+
+    int resolved = 0;
+    for (size_t i = 0; i < count; i++)
+        if (cc_out[i][0]) resolved++;
+    return resolved;
+}
+
+static int geo_resolve_real(const char *const *ips, size_t count,
+                            char (*cc_out)[3], uint64_t deadline_ms) {
+    if (!ips || !cc_out || count == 0) return 0;
+    memset(cc_out, 0, count * sizeof(*cc_out));
+    if (daemon_shutting_down()) return 0;
+    if (deadline_ms && time_ms() >= deadline_ms) return 0;
+
+    int resolved = 0;
+    int ipapi_dead = 0;
+    for (size_t off = 0; off < count && !ipapi_dead; off += 100) {
+        if (daemon_shutting_down()) return resolved;
+        if (deadline_ms && time_ms() >= deadline_ms) return resolved;
+        size_t n = count - off < 100 ? count - off : 100;
+        int filled = geo_ipapi_batch(ips + off, cc_out + off, n, deadline_ms);
+        if (filled < 0) {
+            ipapi_dead = 1;
+            log_warn("Geo filter: ip-api batch unavailable; using HTTPS geo providers");
+            break;
+        }
+        resolved += filled;
+    }
+    if (daemon_shutting_down()) return resolved;
+    if (deadline_ms && time_ms() >= deadline_ms) return resolved;
+
+    size_t nu = 0;
+    for (size_t i = 0; i < count; i++)
+        if (!cc_out[i][0]) nu++;
+    if (nu == 0) return resolved;
+    const char **uips = malloc(nu * sizeof(*uips));
+    char (*ucc)[3] = calloc(nu, sizeof(*ucc));
+    if (!uips || !ucc) {
+        free(uips);
+        free(ucc);
+        return resolved;
+    }
+    size_t k = 0;
+    for (size_t i = 0; i < count; i++)
+        if (!cc_out[i][0]) uips[k++] = ips[i];
+    int got = geo_https_resolve(uips, nu, ucc, deadline_ms);
+    if (got > 0) {
+        k = 0;
+        for (size_t i = 0; i < count; i++) {
+            if (cc_out[i][0]) continue;
+            if (ucc[k][0]) {
+                memcpy(cc_out[i], ucc[k], 3);
+                resolved++;
+            }
+            k++;
+        }
+    }
+    free(uips);
+    free(ucc);
+    return resolved;
+}
+
 /* Drop alive proxies whose exit IP sits in a country where EarnApp is
- * suspended. Uses ip-api's batch endpoint (100 IPs/request, 15 req/min) so a
- * pool of a few hundred survivors costs a handful of requests instead of one
- * per proxy. Fails open for the non-allow-list case when the geo API is
- * unreachable. deadline_ms (0 = none) bounds the pass; once a deadline-bound
- * pass times out, alive entries that were not positively verified clean are
- * dropped so a caller never receives unchecked exits as usable. */
+ * suspended, or outside the allow-list when one is active. Primary resolver is
+ * ip-api's batch endpoint (100 IPs/request); when it is unreachable the HTTPS
+ * provider chain resolves each IP. Provider-supplied country metadata recorded
+ * in proxy_t.geo_ok is used as a soft fallback when lookups fail for an entry,
+ * and a complete lookup outage in allow-list mode keeps the alive IPv4 pool
+ * rather than emptying it. deadline_ms (0 = none) bounds the pass; once a
+ * bounded pass times out, alive entries not positively verified are dropped. */
 static int proxy_pool_filter_countries_until(proxy_pool_t *pool,
                                              uint64_t deadline_ms) {
     if (!pool || pool->count == 0 || daemon_shutting_down()) return 0;
@@ -1216,172 +1504,132 @@ static int proxy_pool_filter_countries_until(proxy_pool_t *pool,
         return removed;
     }
 
+    int allow_only = proxy_only_country_active();
     log_info("Geo filter: checking %zu alive proxies (country only)...", alive);
 
-    int removed = 0, batches = 0, timed_out = 0;
-    size_t *bidx = malloc(sizeof(size_t) * 100);
-    char (*bips)[20] = malloc(sizeof(char[20]) * 100);
-    char *body = malloc(256 * 100);
-    char *resp = malloc(32768);
+    size_t nip = 0;
+    for (size_t i = 0; i < pool->count; i++) {
+        struct in_addr a4;
+        if (pool->proxies[i].alive &&
+            inet_pton(AF_INET, pool->proxies[i].host, &a4) == 1)
+            nip++;
+    }
+    const char **ips = malloc((nip ? nip : 1) * sizeof(*ips));
+    size_t *pidx = malloc((nip ? nip : 1) * sizeof(*pidx));
+    char (*cc)[3] = calloc(nip ? nip : 1, sizeof(*cc));
     unsigned char *verified = calloc(pool->count, 1);
-    if (!bidx || !bips || !body || !resp || !verified) {
-        free(bidx); free(bips); free(body); free(resp); free(verified);
+    if (!ips || !pidx || !cc || !verified) {
+        free(ips); free(pidx); free(cc); free(verified);
+        log_warn("Geo filter: out of memory");
         return 0;
     }
 
-    size_t n = 0;
-    for (size_t i = 0; i <= pool->count; i++) {
-        if (daemon_shutting_down()) break;
-        if (deadline_ms && time_ms() >= deadline_ms) { timed_out = 1; break; }
-        if (i < pool->count && pool->proxies[i].alive &&
-            inet_pton(AF_INET, pool->proxies[i].host, &(struct in_addr){0}) == 1) {
-            /* inet_pton succeeded => a dotted-IPv4 literal (<= 15 chars),
-             * but copy through an explicit bound so the guarantee is visible
-             * to the compiler (and to -Wformat-truncation). */
-            size_t hl = strlen(pool->proxies[i].host);
-            if (hl >= sizeof(bips[n])) continue; /* unreachable */
-            memcpy(bips[n], pool->proxies[i].host, hl + 1);
-            bidx[n] = i;
-            n++;
-        }
-        if (n > 0 && (n == 100 || i == pool->count)) {
-            const size_t bodycap = 256 * 100;
-            size_t off = 0;
-            int bl = snprintf(body + off, bodycap - off, "[");
-            if (bl < 0 || (size_t)bl >= bodycap - off) { n = 0; continue; }
-            off += (size_t)bl;
-            for (size_t k = 0; k < n; k++) {
-                bl = snprintf(body + off, bodycap - off, "%s\"%s\"",
-                              k ? "," : "", bips[k]);
-                if (bl < 0 || (size_t)bl >= bodycap - off) { off = bodycap; break; }
-                off += (size_t)bl;
-            }
-            if (off < bodycap) {
-                bl = snprintf(body + off, bodycap - off, "]");
-                if (bl > 0 && (size_t)bl < bodycap - off) off += (size_t)bl;
-            }
-            if (off >= bodycap) { n = 0; continue; }
-
-            batches++;
-            int parsed_ok = 0;
-            int post_rc = -1;
-            for (int attempt = 0; attempt < 3 && post_rc != 0; attempt++) {
-                if (attempt) {
-                    if (daemon_shutting_down()) break;
-                    uint64_t pause = 1000;
-                    if (deadline_ms) {
-                        uint64_t now = time_ms();
-                        if (now >= deadline_ms) break;
-                        if (deadline_ms - now < pause) pause = deadline_ms - now;
-                    }
-                    if (proxy_sleep_ms(pause)) break;
-                    if (deadline_ms && time_ms() >= deadline_ms) break;
-                }
-                post_rc = http_post_simple("ip-api.com",
-                                           "/batch?fields=query,countryCode",
-                                           body, resp, 32768, deadline_ms);
-            }
-            if (post_rc == 0) {
-                json_value_t *root = json_parse(resp);
-                if (root && root->type == JSON_ARRAY) {
-                    unsigned char seen[100] = {0};
-                    parsed_ok = 1;
-                    for (size_t k = 0; k < json_array_size(root); k++) {
-                        json_value_t *it = json_array_get(root, k);
-                        const char *q = json_get_string(it, "query");
-                        if (!q) continue;
-                        const char *cc = json_get_string(it, "countryCode");
-                        int blocked = (cc && proxy_country_blocked(cc));
-                        for (size_t m = 0; m < n; m++) {
-                            if (strcmp(bips[m], q) != 0) continue;
-                            seen[m] = 1;
-                            if (!cc || blocked) {
-                                const char *why = !cc ? "unverified" : cc;
-                                pool->proxies[bidx[m]].alive = 0;
-                                removed++;
-                                log_info("Geo filter: drop %s (%s)", q, why);
-                            } else {
-                                verified[bidx[m]] = 1;
-                            }
-                            break;
-                        }
-                    }
-                    /* A missing answer is not proof that an exit is clean. */
-                    for (size_t m = 0; m < n; m++) {
-                        if (seen[m] || !pool->proxies[bidx[m]].alive) continue;
-                        pool->proxies[bidx[m]].alive = 0;
-                        removed++;
-                        log_info("Geo filter: drop %s (unverified)", bips[m]);
-                    }
-                }
-                json_free(root);
-            }
-            if (!parsed_ok) {
-                /* Geo providers can become unreachable (rate-limited IP,
-                 * egress block). Without an allow-list, defer to EarnApp's own
-                 * gate (it bans VPN/DCH on the first decline) so the pool does
-                 * not starve. WITH an allow-list (e.g. US-only) an unverified
-                 * exit cannot be proven to be in the required country, so it
-                 * must be dropped — otherwise every other country leaks back
-                 * into the pool through this path. */
-                if (proxy_only_country_active()) {
-                    log_warn("Geo filter: geo API unavailable; dropping %zu unverified exits (allow-list requires verified country)", n);
-                    for (size_t m = 0; m < n; m++) {
-                        if (!pool->proxies[bidx[m]].alive) continue;
-                        pool->proxies[bidx[m]].alive = 0;
-                        removed++;
-                    }
-                } else {
-                    log_warn("Geo filter: geo API unavailable; deferring %zu exits to EarnApp gate", n);
-                }
-            }
-            n = 0;
-            /* ip-api free tier: <=15 batch calls/minute. */
-            if (batches % 12 == 0 && i < pool->count) {
-                uint64_t pause = 5000;
-                if (deadline_ms) {
-                    uint64_t now = time_ms();
-                    if (now >= deadline_ms) { timed_out = 1; break; }
-                    if (deadline_ms - now < pause) pause = deadline_ms - now;
-                }
-                if (proxy_sleep_ms(pause)) break;
-                if (deadline_ms && time_ms() >= deadline_ms) { timed_out = 1; break; }
-            }
-        }
+    size_t k = 0;
+    for (size_t i = 0; i < pool->count; i++) {
+        struct in_addr a4;
+        if (!pool->proxies[i].alive) continue;
+        if (inet_pton(AF_INET, pool->proxies[i].host, &a4) != 1) continue;
+        pidx[k] = i;
+        ips[k] = pool->proxies[i].host;
+        k++;
     }
 
-    /* Deadline expiry: entries never positively verified clean (unprocessed
-     * batches / hostnames / fail-open leftovers) must not be handed back as
-     * usable when the caller asked for a bounded pass. */
-    if (timed_out || (deadline_ms && time_ms() >= deadline_ms)) {
-        for (size_t i = 0; i < pool->count; i++) {
-            if (!pool->proxies[i].alive || verified[i]) continue;
-            pool->proxies[i].alive = 0;
-            removed++;
-        }
-        log_info("Geo filter: stopped at deadline; dropped unverified exits");
+    int resolved = 0;
+    if (nip > 0) {
+        proxy_geo_resolver_fn hook = g_geo_test_hook;
+        if (hook)
+            resolved = hook(ips, nip, cc, deadline_ms);
+        else
+            resolved = geo_resolve_real(ips, nip, cc, deadline_ms);
+        if (resolved < 0) resolved = 0;
+        if (resolved > (int)nip) resolved = (int)nip;
     }
 
-    /* Allow-list mode cannot prove the country of a hostname exit (the geo
-     * probe only batches IPv4 literals), so drop alive proxies that are not
-     * IPv4 literals. Losing hostname exits here is the correct strict trade:
-     * an unverifiable exit must not leak into a CC-only pool. */
-    if (proxy_only_country_active()) {
-        for (size_t i = 0; i < pool->count; i++) {
-            if (!pool->proxies[i].alive) continue;
-            struct in_addr a4;
-            if (inet_pton(AF_INET, pool->proxies[i].host, &a4) != 1) {
-                pool->proxies[i].alive = 0;
+    int removed = 0;
+    size_t metadata_kept = 0;
+    for (size_t m = 0; m < nip; m++) {
+        size_t i = pidx[m];
+        proxy_t *p = &pool->proxies[i];
+        char norm[3];
+        if (cc[m][0] && proxy_validate_country(cc[m], norm) == 0) {
+            if (proxy_country_blocked(norm)) {
+                p->alive = 0;
                 removed++;
-                log_info("Geo filter: drop %s (allow-list requires a verifiable IPv4 exit)",
-                         pool->proxies[i].host);
+                log_info("Geo filter: drop %s (%s)", p->host, norm);
+            } else {
+                verified[i] = 1;
+                p->geo_ok = 1;
             }
+        } else if (p->geo_ok) {
+            verified[i] = 1;
+            metadata_kept++;
         }
     }
+    if (metadata_kept > 0)
+        log_info("Geo filter: retained %zu proxies via provider country metadata",
+                 metadata_kept);
 
-    free(bidx); free(bips); free(body); free(resp); free(verified);
-    log_info("Geo filter: dropped %d proxies (blocked/unverified country) in %d batches",
-             removed, batches);
+    /* Complete geo-lookup outage in allow-list mode: if no IP received any
+     * country verdict and no metadata confirmed an allowed country, keeping
+     * the alive IPv4 exits is strictly better than leaving every node offline.
+     * Traffic still leaves through these proxies (never the host IP) and
+     * EarnApp's own gate rejects disallowed exits. */
+    int outage_last_resort = 0;
+    if (allow_only && nip > 0 && resolved == 0 && metadata_kept == 0) {
+        outage_last_resort = 1;
+        size_t kept = 0;
+        for (size_t m = 0; m < nip; m++) {
+            size_t i = pidx[m];
+            if (!pool->proxies[i].alive) continue;
+            verified[i] = 1;
+            kept++;
+        }
+        log_warn("Geo filter: all country lookups unavailable; keeping %zu "
+                 "unverified IPv4 exits as last resort", kept);
+    }
+
+    int expired = (deadline_ms && time_ms() >= deadline_ms);
+    size_t dropped_unverified = 0;
+    for (size_t i = 0; i < pool->count; i++) {
+        proxy_t *p = &pool->proxies[i];
+        if (!p->alive || verified[i]) continue;
+        struct in_addr a4;
+        int is_ipv4 = inet_pton(AF_INET, p->host, &a4) == 1;
+        if (allow_only && !is_ipv4) {
+            /* Allow-list mode cannot prove the country of a hostname exit. */
+            p->alive = 0;
+            removed++;
+            log_info("Geo filter: drop %s (allow-list requires a verifiable IPv4 exit)",
+                     p->host);
+            continue;
+        }
+        if (allow_only || expired || resolved > 0) {
+            p->alive = 0;
+            removed++;
+            dropped_unverified++;
+            if (!allow_only)
+                log_info("Geo filter: drop %s (unverified)", p->host);
+        }
+        /* No allow-list and no geo verdict at all: defer to EarnApp's gate. */
+    }
+    if (!allow_only && resolved == 0) {
+        size_t deferred = 0;
+        for (size_t i = 0; i < pool->count; i++)
+            if (pool->proxies[i].alive && !verified[i]) deferred++;
+        if (deferred > 0)
+            log_warn("Geo filter: geo API unavailable; deferring %zu exits to EarnApp gate",
+                     deferred);
+    }
+    if (expired && dropped_unverified > 0)
+        log_info("Geo filter: stopped at deadline; dropped %zu unverified exits",
+                 dropped_unverified);
+    if (allow_only && !outage_last_resort && dropped_unverified > 0)
+        log_warn("Geo filter: country lookup unavailable for %zu exits; dropped "
+                 "(allow-list requires verified country)", dropped_unverified);
+
+    free(ips); free(pidx); free(cc); free(verified);
+    log_info("Geo filter: dropped %d proxies (blocked/unverified/wrong country); "
+             "resolved %d/%zu exit IPs", removed, resolved, nip);
     return removed;
 }
 
@@ -1433,7 +1681,7 @@ int proxy_pool_rank_and_save(proxy_pool_t *pool, int keep_max) {
 }
 
 #define PROXY_BOOTSTRAP_MAX_CANDIDATES 12000
-#define PROXY_GEO_RESERVE_MAX_MS 30000ULL
+#define PROXY_GEO_RESERVE_MAX_MS 45000ULL
 #define PROXY_FETCH_MIN_MS 30000ULL
 #define PROXY_FETCH_MAX_MS 90000ULL
 
@@ -1473,13 +1721,17 @@ int proxy_pool_bootstrap(proxy_pool_t *pool, int budget_sec) {
 
     /* Always liveness-test (deadline-bounded); the post-join sweep marks any
      * proxy not actually probed dead so nothing unvalidated is persisted.
-     * Keep up to a quarter of the remaining budget (max 30s) for the geo
-     * verification pass so proxies proven alive late can still be qualified. */
+     * Keep a third of the remaining budget (30-45s, but at most half of a
+     * small budget) for the geo verification pass so proxies proven alive
+     * late can still be qualified even if a provider is slow. */
     now = time_ms();
     uint64_t probe_deadline = deadline;
     if (now < deadline) {
-        uint64_t reserve = (deadline - now) / 4;
+        uint64_t remain = deadline - now;
+        uint64_t reserve = remain / 3;
+        if (reserve < 30000ULL) reserve = 30000ULL;
         if (reserve > PROXY_GEO_RESERVE_MAX_MS) reserve = PROXY_GEO_RESERVE_MAX_MS;
+        if (reserve > remain / 2) reserve = remain / 2;
         probe_deadline = deadline - reserve;
     }
     proxy_pool_test_all(pool, PROXY_TEST_MAX_WORKERS, 8, 0, probe_deadline);
@@ -1704,6 +1956,7 @@ int proxy_pool_merge_alive(proxy_pool_t *dest, const proxy_pool_t *cand,
                     p->alive = 1;
                     p->last_check = time(NULL);
                     p->type = cp->type;
+                    p->geo_ok = cp->geo_ok;
                     snprintf(p->user, sizeof(p->user), "%s", cp->user);
                     snprintf(p->pass, sizeof(p->pass), "%s", cp->pass);
                     merged++;
@@ -1713,8 +1966,10 @@ int proxy_pool_merge_alive(proxy_pool_t *dest, const proxy_pool_t *cand,
         }
         if (dup) continue;
         if (proxy_pool_add_ex(dest, cp->type, cp->host, cp->port,
-                              cp->user, cp->pass) == 0)
+                              cp->user, cp->pass) == 0) {
+            dest->proxies[dest->count - 1].geo_ok = cp->geo_ok;
             merged++;
+        }
     }
     if (merged > 0 && save_path && save_path[0])
         proxy_pool_save(save_path, dest);

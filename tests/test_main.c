@@ -3544,7 +3544,11 @@ static void test_proxy_pool_merge_alive(void) {
                             "newuser", "newpass") == 0, "merge cand new");
     CHECK(proxy_pool_add_ex(&cand, PROXY_HTTP, "192.0.2.5", 80,
                             NULL, NULL) == 0, "merge cand dead");
-    if (cand.count == 5) cand.proxies[4].alive = 0;
+    if (cand.count == 5) {
+        cand.proxies[1].geo_ok = 1;
+        cand.proxies[3].geo_ok = 1;
+        cand.proxies[4].alive = 0;
+    }
 
     int merged = proxy_pool_merge_alive(&dest, &cand, 0, "proxies.txt");
     CHECK(merged == 2 && dest.count == 4,
@@ -3558,7 +3562,8 @@ static void test_proxy_pool_merge_alive(void) {
         p = &dest.proxies[1];
         CHECK(p->alive == 1 && p->type == PROXY_SOCKS5H &&
               strcmp(p->user, "us:er") == 0 &&
-              strcmp(p->pass, "p+ss%word") == 0 && p->last_check > 0,
+              strcmp(p->pass, "p+ss%word") == 0 && p->last_check > 0 &&
+              p->geo_ok == 1,
               "merge revives dead duplicate with candidate dialect/creds");
         p = &dest.proxies[2];
         CHECK(p->banned == 1 && p->alive == 0,
@@ -3567,8 +3572,8 @@ static void test_proxy_pool_merge_alive(void) {
         CHECK(strcmp(p->host, "192.0.2.4") == 0 && p->port == 443 &&
               p->type == PROXY_HTTPS && p->alive == 1 &&
               strcmp(p->user, "newuser") == 0 &&
-              strcmp(p->pass, "newpass") == 0,
-              "merge appends new alive candidate");
+              strcmp(p->pass, "newpass") == 0 && p->geo_ok == 1,
+              "merge appends new alive candidate with geo metadata flag");
         int saw_dead_cand = 0;
         for (size_t i = 0; i < dest.count; i++)
             if (strcmp(dest.proxies[i].host, "192.0.2.5") == 0)
@@ -3760,6 +3765,239 @@ static void test_proxy_geo_filter_deadline(void) {
     CHECK(pool.proxies[0].alive == 1, "geo filter shutdown leaves pool untouched");
     g_test_shutdown = 0;
     proxy_pool_free(&pool);
+}
+
+static int geo_test_hook_region(const char *const *ips, size_t count,
+                                char (*cc_out)[3], uint64_t deadline_ms) {
+    (void)deadline_ms;
+    int resolved = 0;
+    for (size_t i = 0; i < count; i++) {
+        cc_out[i][0] = '\0';
+        const char *dot = strrchr(ips[i], '.');
+        int octet = dot ? atoi(dot + 1) : -1;
+        const char *cc = NULL;
+        if (octet == 30) cc = "US";
+        else if (octet == 31) cc = "ID";
+        else if (octet == 32) cc = "DE";
+        if (cc) {
+            memcpy(cc_out[i], cc, 3);
+            resolved++;
+        }
+    }
+    return resolved;
+}
+
+static int geo_test_hook_outage(const char *const *ips, size_t count,
+                                char (*cc_out)[3], uint64_t deadline_ms) {
+    (void)ips;
+    (void)deadline_ms;
+    for (size_t i = 0; i < count; i++) cc_out[i][0] = '\0';
+    return 0;
+}
+
+static void test_proxy_geo_filter_providers(void) {
+    proxy_pool_t pool;
+    g_test_shutdown = 0;
+    proxy_set_only_country(NULL);
+    proxy_set_geo_resolver_test_hook(geo_test_hook_region);
+
+    /* No allow-list: allowed countries kept, hard-blocked ID dropped */
+    memset(&pool, 0, sizeof(pool));
+    CHECK(proxy_pool_add(&pool, PROXY_HTTP, "192.0.2.30", 8080) == 0, "geo provider fixture US");
+    CHECK(proxy_pool_add(&pool, PROXY_HTTP, "192.0.2.31", 8080) == 0, "geo provider fixture ID");
+    CHECK(proxy_pool_add(&pool, PROXY_HTTP, "192.0.2.32", 8080) == 0, "geo provider fixture DE");
+    CHECK(proxy_pool_add(&pool, PROXY_HTTP, "192.0.2.33", 8080) == 0, "geo provider fixture unverified");
+    int removed = proxy_pool_filter_countries_deadline(&pool, 0);
+    CHECK(removed == 2, "blocked + unresolved dropped without allow-list (removed=%d)", removed);
+    CHECK(pool.proxies[0].alive == 1 && pool.proxies[1].alive == 0 &&
+          pool.proxies[2].alive == 1 && pool.proxies[3].alive == 0,
+          "no-allow-list keeps US/DE, drops ID/unresolved");
+    CHECK(pool.proxies[0].geo_ok == 1 && pool.proxies[1].geo_ok == 0 &&
+          pool.proxies[2].geo_ok == 1,
+          "resolved countries marked geo_ok on kept entries");
+    proxy_pool_free(&pool);
+
+    /* Allow-list US: only the US exit survives (ID/DE are blocked by the
+     * allow-list itself, unresolved cannot be proven). */
+    CHECK(proxy_set_only_country("US") == 0, "geo provider set allow-list US");
+    memset(&pool, 0, sizeof(pool));
+    CHECK(proxy_pool_add(&pool, PROXY_HTTP, "192.0.2.30", 8080) == 0, "allow US fixture");
+    CHECK(proxy_pool_add(&pool, PROXY_HTTP, "192.0.2.31", 8080) == 0, "allow ID fixture");
+    CHECK(proxy_pool_add(&pool, PROXY_HTTP, "192.0.2.32", 8080) == 0, "allow DE fixture");
+    CHECK(proxy_pool_add(&pool, PROXY_HTTP, "192.0.2.33", 8080) == 0, "allow unresolved fixture");
+    removed = proxy_pool_filter_countries_deadline(&pool, 0);
+    CHECK(removed == 3, "allow-list keeps only allowed country (removed=%d)", removed);
+    CHECK(pool.proxies[0].alive == 1 && pool.proxies[1].alive == 0 &&
+          pool.proxies[2].alive == 0 && pool.proxies[3].alive == 0,
+          "allow-list leaves only the US proxy alive");
+    proxy_pool_free(&pool);
+
+    /* Hostname exits cannot be proven in allow-list mode. */
+    memset(&pool, 0, sizeof(pool));
+    CHECK(proxy_pool_add(&pool, PROXY_HTTP, "192.0.2.30", 8080) == 0, "hostname fixture IPv4");
+    CHECK(proxy_pool_add(&pool, PROXY_HTTP, "proxy.example.com", 8080) == 0,
+          "hostname fixture domain");
+    removed = proxy_pool_filter_countries_deadline(&pool, 0);
+    CHECK(removed == 1 && pool.proxies[0].alive == 1 && pool.proxies[1].alive == 0,
+          "allow-list drops hostname exit, keeps verified IPv4");
+    proxy_pool_free(&pool);
+
+    proxy_set_geo_resolver_test_hook(NULL);
+    proxy_set_only_country(NULL);
+}
+
+static void test_proxy_geo_filter_outage(void) {
+    proxy_pool_t pool;
+    g_test_shutdown = 0;
+    proxy_set_geo_resolver_test_hook(geo_test_hook_outage);
+
+    /* Total lookup outage in allow-list mode with no metadata: the alive IPv4
+     * pool is kept as a last resort instead of leaving every node offline. */
+    CHECK(proxy_set_only_country("US") == 0, "outage set allow-list US");
+    memset(&pool, 0, sizeof(pool));
+    CHECK(proxy_pool_add(&pool, PROXY_HTTP, "192.0.2.40", 8080) == 0, "outage fixture 1");
+    CHECK(proxy_pool_add(&pool, PROXY_HTTP, "192.0.2.41", 8080) == 0, "outage fixture 2");
+    int removed = proxy_pool_filter_countries_deadline(&pool, 0);
+    CHECK(removed == 0 && pool.proxies[0].alive == 1 && pool.proxies[1].alive == 1,
+          "allow-list lookup outage keeps IPv4 pool as last resort");
+    proxy_pool_free(&pool);
+
+    /* Metadata geo_ok is a soft fallback when lookups fail: matching exits are
+     * retained, unverified ones are still dropped. */
+    memset(&pool, 0, sizeof(pool));
+    CHECK(proxy_pool_add(&pool, PROXY_HTTP, "192.0.2.40", 8080) == 0, "metadata fixture 1");
+    CHECK(proxy_pool_add(&pool, PROXY_HTTP, "192.0.2.41", 8080) == 0, "metadata fixture 2");
+    pool.proxies[0].geo_ok = 1;
+    removed = proxy_pool_filter_countries_deadline(&pool, 0);
+    CHECK(removed == 1 && pool.proxies[0].alive == 1 && pool.proxies[1].alive == 0,
+          "metadata geo_ok kept, unverified dropped during outage");
+    proxy_pool_free(&pool);
+
+    /* Last resort still never admits an unverifiable hostname exit. */
+    memset(&pool, 0, sizeof(pool));
+    CHECK(proxy_pool_add(&pool, PROXY_HTTP, "192.0.2.40", 8080) == 0, "outage IPv4 fixture");
+    CHECK(proxy_pool_add(&pool, PROXY_HTTP, "proxy.example.com", 8080) == 0,
+          "outage hostname fixture");
+    removed = proxy_pool_filter_countries_deadline(&pool, 0);
+    CHECK(removed == 1 && pool.proxies[0].alive == 1 && pool.proxies[1].alive == 0,
+          "allow-list outage last resort keeps IPv4 only");
+    proxy_pool_free(&pool);
+
+    /* Without an allow-list a total lookup outage defers to EarnApp's gate. */
+    proxy_set_only_country(NULL);
+    memset(&pool, 0, sizeof(pool));
+    CHECK(proxy_pool_add(&pool, PROXY_HTTP, "192.0.2.40", 8080) == 0, "defer fixture 1");
+    CHECK(proxy_pool_add(&pool, PROXY_HTTP, "192.0.2.41", 8080) == 0, "defer fixture 2");
+    removed = proxy_pool_filter_countries_deadline(&pool, 0);
+    CHECK(removed == 0 && pool.proxies[0].alive == 1 && pool.proxies[1].alive == 1,
+          "no-allow-list outage defers unverified exits");
+    proxy_pool_free(&pool);
+
+    proxy_set_geo_resolver_test_hook(NULL);
+}
+
+static void test_proxy_geo_metadata_capture(void) {
+    g_test_shutdown = 0;
+    CHECK(proxy_set_only_country("US") == 0, "metadata capture set allow-list US");
+    const char *doc =
+        "["
+        "{\"ip\":\"198.51.100.60\",\"port\":8080,\"protocol\":\"http\","
+        "\"country_code\":\"US\"},"
+        "{\"ip\":\"198.51.100.61\",\"port\":8080,\"protocol\":\"http\"},"
+        "{\"ip\":\"198.51.100.62\",\"port\":8080,\"protocol\":\"http\","
+        "\"country_code\":\"DE\"}"
+        "]";
+    json_value_t *arr = json_parse(doc);
+    CHECK(arr && arr->type == JSON_ARRAY, "geo metadata JSON parses");
+    if (arr) {
+        proxy_pool_t pool = {0};
+        int added = proxy_pool_add_api_items(&pool, arr);
+        CHECK(added == 2 && pool.count == 2,
+              "allow-list keeps US/no-metadata, drops other-country (added=%d)", added);
+        if (pool.count == 2) {
+            CHECK(strcmp(pool.proxies[0].host, "198.51.100.60") == 0 &&
+                  pool.proxies[0].geo_ok == 1,
+                  "matching provider country recorded as geo_ok");
+            CHECK(strcmp(pool.proxies[1].host, "198.51.100.61") == 0 &&
+                  pool.proxies[1].geo_ok == 0,
+                  "missing provider country leaves geo_ok unset");
+        }
+        proxy_pool_free(&pool);
+    }
+    json_free(arr);
+    proxy_set_only_country(NULL);
+}
+
+static void test_https_get_deadline(void) {
+    FILE *fp = fopen("tests/tmp_geo_ca.pem", "w");
+    CHECK(fp != NULL, "write geo test CA file");
+    if (!fp) return;
+    fputs(TEST_CERT_PEM, fp);
+    fclose(fp);
+    setenv("SSL_CERT_FILE", "tests/tmp_geo_ca.pem", 1);
+
+    const char *body_json = "{\"country\":\"US\"}";
+    const char *resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                       "Content-Length: 16\r\n\r\n{\"country\":\"US\"}";
+    tls_http_scenario_t sc = { resp, strlen(resp), 0 };
+    uint16_t port = 0;
+    mock_server_t *srv = mock_server_start(1, tls_http_handler, &sc, &port);
+    CHECK(srv != NULL, "geo https mock server start");
+    if (srv) {
+        buf_t out;
+        CHECK(buf_init(&out, 64) == 0, "geo https buf init");
+        int rc = https_get_deadline("localhost", port,
+                                    "/v1/ip/country/8.8.8.8.json", &out,
+                                    time_ms() + 5000);
+        CHECK(rc == 0 && out.len == strlen(body_json) &&
+              strcmp(out.data, body_json) == 0,
+              "https_get_deadline decodes Content-Length response (rc=%d body=%.40s)",
+              rc, out.data ? out.data : "");
+        buf_free(&out);
+        mock_server_stop(srv);
+    }
+
+    const char *chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                          "5\r\nhello\r\n0\r\n\r\n";
+    sc.resp = chunked;
+    sc.len = strlen(chunked);
+    srv = mock_server_start(1, tls_http_handler, &sc, &port);
+    if (srv) {
+        buf_t out;
+        buf_init(&out, 32);
+        int rc = https_get_deadline("localhost", port, "/chunk", &out,
+                                    time_ms() + 5000);
+        CHECK(rc == 0 && out.len == 5 && memcmp(out.data, "hello", 5) == 0,
+              "https_get_deadline decodes chunked response");
+        buf_free(&out);
+        mock_server_stop(srv);
+    }
+
+    const char *notfound = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+    sc.resp = notfound;
+    sc.len = strlen(notfound);
+    srv = mock_server_start(1, tls_http_handler, &sc, &port);
+    if (srv) {
+        buf_t out;
+        buf_init(&out, 32);
+        int rc = https_get_deadline("localhost", port, "/missing", &out,
+                                    time_ms() + 5000);
+        CHECK(rc == 1 && out.len == 0,
+              "https_get_deadline reports non-200 status distinctly (rc=%d)", rc);
+        buf_free(&out);
+        mock_server_stop(srv);
+    }
+
+    buf_t out;
+    buf_init(&out, 32);
+    uint64_t now = time_ms();
+    uint64_t past = now > 100 ? now - 100 : 1;
+    int rc = https_get_deadline("localhost", port, "/late", &out, past);
+    CHECK(rc == -1 && out.len == 0, "https_get_deadline rejects past deadline");
+    buf_free(&out);
+
+    unsetenv("SSL_CERT_FILE");
+    unlink("tests/tmp_geo_ca.pem");
 }
 
 static void test_proxy_fetch_deadlines(void) {
@@ -4284,6 +4522,7 @@ int main(void) {
     test_proxy_handshakes_more();
     test_https_proxy_nested_tls();
     test_http_client();
+    test_https_get_deadline();
     test_http_keepalive();
     test_tls_read_until_boundary();
     test_tls_verify();
@@ -4300,6 +4539,9 @@ int main(void) {
     test_proxy_country_url();
     test_proxy_test_deadline_sweep();
     test_proxy_geo_filter_deadline();
+    test_proxy_geo_filter_providers();
+    test_proxy_geo_filter_outage();
+    test_proxy_geo_metadata_capture();
     test_proxy_fetch_deadlines();
     test_proxy_bootstrap_shutdown();
     test_shutdown_predicates();

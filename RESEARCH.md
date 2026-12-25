@@ -136,17 +136,29 @@ earnapp2/
   (control) / byte stream di dalam TLS proxy (data plane).
 - Metadata provider (`is_datacenter`, `tls_intercepted`, hosting, transparency, status, dll.)
   **tidak pernah** menolak kandidat; hanya endpoint malformed dan negara yang diblokir yang
-  dilewati. Probe liveness memakai jalur dial produksi (WS terverifikasi ke
+  dilewati. Negara dari metadata API (`country_code`/`countryCode`/`country`/`geolocation.country`)
+  yang valid dan tidak diblokir disimpan sebagai `geo_ok` sebagai fallback lunak saat lookup geo
+  gagal. Probe liveness memakai jalur dial produksi (WS terverifikasi ke
   `proxyjs.brdtnet.com` + CONNECT `1.1.1.1:443`) dan mencatat transport yang benar-benar lolos.
+- Geo-filter negara: ip-api batch (`/batch?fields=query,countryCode`, cap connect 3,5 detik;
+  langsung ditinggalkan untuk pass itu bila gagal transport/HTTP/parse) lalu fallback HTTPS paralel
+  terverifikasi (`get.geojs.io`, `ipwho.is`, `api.country.is`, `ipinfo.io`, `api.iplocation.net`,
+  masing-masing cap 3,5 detik, circuit-breaker 3 kegagalan transport). Negara yang ter-resolve dan
+  diblokir/salah selalu dibuang; entri tanpa hasil lookup tapi punya `geo_ok` dipertahankan; bila
+  lookup benar-benar mati (0 resolve, 0 metadata) dalam mode allow-list, exit IPv4 alive
+  dipertahankan sebagai upaya terakhir agar pool tidak kosong (hostname tetap dibuang). Tanpa
+  allow-list, jika tidak ada hasil lookup sama sekali, exit diserahkan ke gate EarnApp.
 - Startup (non-direct, bukan `-pf`): jika `proxies.txt` punya <80 entri alive, `main` menjalankan
   `proxy_pool_bootstrap(&fresh, 120)` secara sinkron SEBELUM worker apa pun start — fetch API/raw
-  konkuren, probe liveness (hingga 256 worker, ber-deadline), geo-filter, lalu simpan survivor ke
-  `proxies.txt` (`proxy_pool_rank_and_save`). Setelah itu semua node start bersamaan di loop turn
-  pertama (tanpa stagger) dan langsung dial; `/install_device` dijadwalkan best-effort di loop timer
-  berjarak 2 detik sambil dial berjalan (tidak lagi membatasi startup per node) dan dicoba ulang
-  saat reconnect. `proxy_maintainer` tetap top-up di background (~120 detik setelah startup fill,
-  atau segera bila pool kering; fetch API/raw, probe, geo-filter; semua fase ber-deadline) dan
-  menyimpan setiap fill/top-up yang berhasil ke `proxies.txt` (merge 600 entri per fill).
+  konkuren, probe liveness (hingga 256 worker, ber-deadline; timeout tiap kandidat dibatasi sisa
+  budget probe), geo-filter, lalu simpan survivor ke `proxies.txt` (`proxy_pool_rank_and_save`).
+  Probe menyisihkan sepertiga sisa budget untuk geo (min 30 dtk, maks 45 dtk, maks separuh sisa).
+  Setelah itu semua node start bersamaan di loop turn pertama (tanpa stagger) dan langsung dial;
+  `/install_device` dijadwalkan best-effort di loop timer berjarak 2 detik sambil dial berjalan
+  (tidak lagi membatasi startup per node) dan dicoba ulang saat reconnect. `proxy_maintainer` tetap
+  top-up di background (~120 detik setelah startup fill, atau segera bila pool kering; fetch
+  API/raw, probe 128 worker, geo-filter; semua fase ber-deadline) dan menyimpan setiap fill/top-up
+  yang berhasil ke `proxies.txt` (merge 600 entri per fill, `geo_ok` dipertahankan).
 - Daemon yang sedang berjalan memantau `nodes.txt` (~1 detik) lewat `registry_watcher` dan
   menambahkan worker hanya untuk UUID aktif yang belum ada di fleet; node yang dipromosikan
   proses `-n` terpisah (save atomik temp+rename) langsung ikut berjalan tanpa restart.
