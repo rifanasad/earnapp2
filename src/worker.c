@@ -616,7 +616,7 @@ int worker_session_handle_message(worker_t *w, int opcode, buf_t *payload) {
              * reference): sdk_version, idle, confdir, dca, ifs, old_cid:null. */
             char initmsg[4096];
             const char *old_cid_json = "null";
-            char old_cid_buf[256];
+            char old_cid_buf[EAPP_MAX_CID + 8]; /* cid + quotes + margin */
             pthread_mutex_lock(&w->conn_lock);
             if (w->cid[0]) {
                 snprintf(old_cid_buf, sizeof(old_cid_buf), "\"%s\"", w->cid);
