@@ -131,7 +131,9 @@ typedef struct {
     time_t last_check;
     int alive;               /* passed control+data-plane probe */
     int banned;              /* EarnApp decline verdict or persistent ban */
-    int success;             /* times EarnApp's gate accepted this exit */
+    int success;             /* times the server accepted this exit (sent
+                              * `connect` after tunnel_init) */
+    int dial_fails;          /* consecutive control-dial failures (TLS/timeout) */
     int geo_ok;              /* country verified against allow-list/blocklist */
 } proxy_t;
 

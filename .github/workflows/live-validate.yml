@@ -90,8 +90,10 @@ jobs:
             if [ $((TICK % 5)) -eq 0 ]; then
               PROXIES=$( [ -f "$HOME/.earnapp/proxies.txt" ] && wc -l < "$HOME/.earnapp/proxies.txt" || echo 0 )
               echo "--- t+${TICK}m progress (redacted) ---"
-              echo "connects=$(grep -c 'connected' soak/daemon.log || true) declines=$(grep -c 'tunnel_init_decline' soak/daemon.log || true) heartbeats=$(grep -c 'status_send heartbeat' soak/daemon.log || true) tunnels_up=$(grep -c 'agent tunnel UP' soak/daemon.log || true) refills=$(grep -c 'self-refill' soak/daemon.log || true) proxies=$PROXIES log_lines=$(wc -l < soak/daemon.log)"
-              tail -8 soak/daemon.log | redact
+              echo "connects=$(grep -c 'connected' soak/daemon.log || true) declines=$(grep -c 'tunnel_init_decline' soak/daemon.log || true) heartbeats=$(grep -c 'status_send heartbeat' soak/daemon.log || true) tunnels_up=$(grep -c 'agent tunnel UP' soak/daemon.log || true) cid_set=$(grep -c 'cid_set received' soak/daemon.log || true) refills=$(grep -c 'self-refill' soak/daemon.log || true) proxies=$PROXIES log_lines=$(wc -l < soak/daemon.log)"
+              # Last key control-plane events (redacted) instead of raw tail,
+              # so the console shows signal instead of a wall of dial failures.
+              grep -E 'connected (via|direct)|tunnel_init_decline|agent tunnel UP|cid_set received|tunnel_init reply|rotated exit|tunnel_init_decline' soak/daemon.log | tail -6 | redact
             fi
           done
           if [ "$STATUS" -eq 0 ]; then

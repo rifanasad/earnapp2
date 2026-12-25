@@ -181,15 +181,23 @@ static int assign_worker(worker_t *w, int rotate) {
 
     size_t chosen = (size_t)-1;
     if (count > 0) {
-        for (int pass = 0; pass < 2 && chosen == (size_t)-1; pass++) {
+        /* Quality-ordered passes: exits the server already accepted a
+         * tunnel_init on (success>0) first, then exits with a clean dial
+         * record, then any idle exit, then shared. Free-proxy pools are
+         * mostly gate-flagged (ip_quality.vpn / ip_type.*), so converging
+         * the fleet on proven exits cuts decline churn and keeps sessions
+         * alive long enough to register as active. */
+        for (int pass = 0; pass < 4 && chosen == (size_t)-1; pass++) {
             for (size_t k = 0; k < count; k++) {
                 size_t i = (g_assign_cursor + k) % count;
                 const proxy_t *p = &g_proxy_pool->proxies[i];
                 if (!p->alive || p->banned) continue;
                 if (rotate && i == old_pi) continue;
-                if (pass == 0 && g_proxy_in_use && i < g_proxy_slots_cap &&
+                if (pass < 3 && g_proxy_in_use && i < g_proxy_slots_cap &&
                     g_proxy_in_use[i])
                     continue;
+                if (pass == 0 && p->success <= 0) continue;
+                if (pass == 1 && p->dial_fails > 0) continue;
                 chosen = i;
                 g_assign_cursor = (i + 1) % count;
                 break;
@@ -518,6 +526,19 @@ static int handle_connect_cmd(worker_t *w, int is_call, long cookie, json_value_
         if (send_ipc_result(w, "connect", cookie, "null") != 0)
             return WORKER_SESSION_CLOSE;
     }
+    /* The server sending `connect` means our tunnel_init passed its IP
+     * quality gate: mark the exit as proven so assignment prefers it. */
+    if (!w->direct) {
+        pthread_mutex_lock(&w->conn_lock);
+        size_t pi = w->proxy_pool_idx;
+        pthread_mutex_unlock(&w->conn_lock);
+        pthread_mutex_lock(&g_proxy_list_mutex);
+        if (g_proxy_pool && pi < g_proxy_pool->count) {
+            g_proxy_pool->proxies[pi].success++;
+            g_proxy_pool->proxies[pi].dial_fails = 0;
+        }
+        pthread_mutex_unlock(&g_proxy_list_mutex);
+    }
     tunnel_start(w, host, (int)port, sni);
     return WORKER_SESSION_CONTINUE;
 }
@@ -637,15 +658,9 @@ int worker_session_handle_message(worker_t *w, int opcode, buf_t *payload) {
                 action = WORKER_SESSION_CLOSE;
             log_info("Worker %s (w%d): tunnel_init reply sent (old_cid=%s)",
                      w->uuid, w->worker_id, old_cid_json);
-            if (!w->direct) {
-                pthread_mutex_lock(&w->conn_lock);
-                size_t pi = w->proxy_pool_idx;
-                pthread_mutex_unlock(&w->conn_lock);
-                pthread_mutex_lock(&g_proxy_list_mutex);
-                if (g_proxy_pool && pi < g_proxy_pool->count)
-                    g_proxy_pool->proxies[pi].success++;
-                pthread_mutex_unlock(&g_proxy_list_mutex);
-            }
+            /* Acceptance is recorded in handle_connect_cmd when the server
+             * actually sends `connect` — a tunnel_init reply alone proves
+             * nothing (declines follow the reply). */
         } else if (strcmp(cmd, "cid_set") == 0) {
             handle_cid_set(w, m);
             log_info("Worker %s (w%d): cid_set received", w->uuid, w->worker_id);
@@ -768,6 +783,7 @@ typedef struct loop_session {
     ws_parser_t *parser; /* owned incremental WS parser */
     eapp_dial_t *dial;   /* in-flight async dial (NULL when idle) */
     char proxy_ip[64];   /* resolved proxy IP for the current attempt */
+    size_t dial_proxy_idx; /* pool exit this attempt dials through */
 
     int fd;              /* underlying socket fd (tls_poll_fd); -1 when none */
     int fd_reg;          /* fd currently registered with the loop */
@@ -1247,6 +1263,7 @@ static void session_start_dial(loop_session_t *s) {
     pthread_mutex_lock(&w->conn_lock);
     direct = w->direct;
     route_type = w->proxy_type;
+    s->dial_proxy_idx = w->proxy_pool_idx;
     snprintf(route_host, sizeof(route_host), "%s", w->proxy_host);
     route_port = w->proxy_port;
     snprintf(route_user, sizeof(route_user), "%s", w->proxy_user);
@@ -1354,12 +1371,24 @@ static void session_dial_done(void *arg, tls_conn_t *conn, dial_result_t result)
         return;
     }
     if (result != DIAL_OK || !conn) {
-        if (result != DIAL_ERR_CANCELLED && result != DIAL_ERR_SHUTDOWN)
+        if (result != DIAL_ERR_CANCELLED && result != DIAL_ERR_SHUTDOWN) {
             log_warn("Worker %s (w%d): control connect failed (result=%d)",
                      s->w->uuid, s->w->worker_id, (int)result);
+            /* Accumulate per-exit dial failure so assignment deprioritizes
+             * exits that keep failing TLS/timeout for this worker. */
+            pthread_mutex_lock(&g_proxy_list_mutex);
+            if (g_proxy_pool && s->dial_proxy_idx < g_proxy_pool->count)
+                g_proxy_pool->proxies[s->dial_proxy_idx].dial_fails++;
+            pthread_mutex_unlock(&g_proxy_list_mutex);
+        }
         session_finish(s, WORKER_SESSION_CLOSE);
         return;
     }
+    /* Reachable exit: clear its dial-failure streak. */
+    pthread_mutex_lock(&g_proxy_list_mutex);
+    if (g_proxy_pool && s->dial_proxy_idx < g_proxy_pool->count)
+        g_proxy_pool->proxies[s->dial_proxy_idx].dial_fails = 0;
+    pthread_mutex_unlock(&g_proxy_list_mutex);
 
     worker_t *w = s->w;
     s->conn = conn;
