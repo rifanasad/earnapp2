@@ -1,0 +1,134 @@
+name: Live validation (proxy-mode soak)
+
+# User-directed live run (2026-12-25): the daemon exercises the real control
+# plane with the user's linked nodes, exiting through a country-allow-listed
+# proxy pool (`-c CC`) — NEVER --direct from the runner IP (a --direct soak
+# got every tunnel_init declined with reason=ip_quality.vpn and turned the
+# dashboard red; see AGENTS.md).
+#
+# Safeguards: node registry only from the EAPP_NODES_TXT secret (never
+# committed/printed), logs UUID/email-redacted before artifact upload, all
+# secret-backed state shredded after the run.
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: 'Soak duration in minutes (runner limit is 360)'
+        required: false
+        default: '240'
+      country:
+        description: 'Proxy country allow-list (-c CC), ISO 3166-1 alpha-2'
+        required: false
+        default: 'US'
+
+jobs:
+  soak:
+    name: Soak (${{ inputs.duration_minutes || 240 }} min, -c ${{ inputs.country || 'US' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y gcc make libssl-dev zlib1g-dev
+
+      - name: Build (warning-free)
+        run: make clean && make CFLAGS="-std=c11 -O2 -Wall -Wextra -Wno-unused-parameter -Werror"
+
+      - name: Seed node registry from secret (contents never logged)
+        env:
+          EAPP_NODES: ${{ secrets.EAPP_NODES_TXT }}
+        run: |
+          if [ -z "$EAPP_NODES" ]; then
+            echo "::error::EAPP_NODES_TXT secret is not set"
+            exit 1
+          fi
+          printf '%s\n' "$EAPP_NODES" > nodes.txt
+          chmod 600 nodes.txt
+          echo "seeded $(wc -l < nodes.txt) registry lines"
+
+      - name: Run daemon soak (proxy mode, country allow-list)
+        env:
+          COUNTRY: ${{ inputs.country }}
+        run: |
+          mkdir -p soak
+          CC="${COUNTRY:-US}"
+          echo "soak args: -c $CC"
+          ./earnappd -c "$CC" > soak/daemon.log 2>&1 &
+          DAEMON_PID=$!
+          echo "$DAEMON_PID" > soak/daemon.pid
+          DURATION_MIN="${{ inputs.duration_minutes }}"
+          DURATION_MIN="${DURATION_MIN:-240}"
+          DEADLINE=$(( $(date +%s) + DURATION_MIN * 60 ))
+          STATUS=0
+          while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+            if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
+              echo "::error::daemon exited early"
+              STATUS=1
+              break
+            fi
+            sleep 60
+          done
+          if [ "$STATUS" -eq 0 ]; then
+            # Graceful shutdown via SIGTERM; in-flight work jobs are bounded
+            # by their own request timeouts, so allow up to 90s to drain.
+            kill -TERM "$DAEMON_PID" 2>/dev/null || true
+            for _ in $(seq 1 90); do
+              kill -0 "$DAEMON_PID" 2>/dev/null || break
+              sleep 1
+            done
+            if kill -0 "$DAEMON_PID" 2>/dev/null; then
+              echo "::error::daemon did not exit within 90s of SIGTERM"
+              kill -KILL "$DAEMON_PID" 2>/dev/null || true
+              STATUS=1
+            fi
+          fi
+          echo "daemon log lines: $(wc -l < soak/daemon.log)"
+          echo "connect lines:   $(grep -c 'connected' soak/daemon.log || true)"
+          echo "heartbeat lines: $(grep -c 'status_send heartbeat' soak/daemon.log || true)"
+          echo "decline lines:   $(grep -c 'tunnel_init_decline' soak/daemon.log || true)"
+          exit "$STATUS"
+
+      - name: Redact and upload logs
+        if: always()
+        run: |
+          mkdir -p redacted
+          # Strip node UUIDs, hashes, emails and claim URLs; only the
+          # redacted copy is ever uploaded.
+          sed -E \
+            -e 's/sdk-node-[0-9a-fA-F]{32}/<uuid>/g' \
+            -e 's/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/<uuid>/g' \
+            -e 's/\b[0-9a-fA-F]{32}\b/<hash>/g' \
+            -e 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/<email>/g' \
+            -e 's#https://[A-Za-z0-9.-]*earnapp\.com/r/[^ "]*#<claim-url>#g' \
+            soak/daemon.log > redacted/daemon.log
+          if grep -Eq 'sdk-node-[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}' redacted/daemon.log; then
+            echo "::error::redaction leak: identifier-shaped string survived"
+            exit 1
+          fi
+          echo "redaction check passed"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: soak-log-redacted
+          path: redacted/daemon.log
+          if-no-files-found: warn
+
+      - name: Destroy secret-backed state
+        if: always()
+        run: |
+          # NB: `command shred` — a bare `shred` inside a function named
+          # shred would recurse into the function itself (bash resolves the
+          # function before PATH) and segfault the step.
+          secure_del() {
+            [ -e "$1" ] || return 0
+            command shred -u "$1" 2>/dev/null || rm -f "$1"
+          }
+          secure_del nodes.txt
+          secure_del soak/daemon.log
+          rm -rf soak
+          # The daemon migrates the CWD registry into its state dir; remove
+          # that copy too (the runner VM is ephemeral, but be thorough).
+          rm -rf "$HOME/.earnapp"
