@@ -137,6 +137,8 @@ typedef struct {
                               * `connect` after tunnel_init) */
     int dial_fails;          /* consecutive control-dial failures (TLS/timeout) */
     int geo_ok;              /* country verified against allow-list/blocklist */
+    int exit_verified;       /* exit IP geo-verified through the proxy itself */
+    char exit_ip[46];        /* observed exit IP (empty = never verified) */
 } proxy_t;
 
 /* How to reach a target: one proxy endpoint plus optional credentials, or a
@@ -651,6 +653,22 @@ int  proxy_validate_country(const char *cc, char out[3]);
 /* Allow-list a single country. Returns 0 on success (NULL/"" clears), -1 invalid. */
 int  proxy_set_only_country(const char *cc);
 int  proxy_only_country_active(void);
+/* Exit geo verification: learn the real EXIT IP + country by querying an
+ * IP-echo service through the proxy (the proxy host IP can differ from the
+ * exit IP on gateways/chains). Returns 0 on a successful lookup, -1 otherwise. */
+int  proxy_exit_geo_check(proxy_t *p, char cc_out[3], char ip_out[46], int timeout_sec);
+/* Parses an ip-api.com/json/ body (caller-IP echo). Returns 0 on success.
+ * Exposed for offline unit tests. */
+int  proxy_exit_geo_parse_body(const char *body, char cc_out[3], char ip_out[46]);
+/* Test hook: replaces the real exit-geo lookup (offline tests). */
+typedef int (*proxy_exit_geo_fn)(proxy_t *p, char cc_out[3], char ip_out[46]);
+void proxy_set_exit_geo_test_hook(proxy_exit_geo_fn fn);
+/* Verifies exits of alive, non-banned proxies against the allow-list.
+ * Allow-list mode is fail-closed: exit-country mismatch or unverifiable lookup
+ * drops the proxy (alive=0). Blocked-country exits are always dropped.
+ * Otherwise best-effort: records exit_ip, drops positively-known blocked exits,
+ * keeps unverifiable ones. Returns the number dropped. */
+int  proxy_pool_verify_exit_geo(proxy_pool_t *pool, uint64_t deadline_ms);
 int  proxy_country_blocked(const char *cc);    /* EarnApp suspended/restricted regions */
 
 /* ===== Proxy pool ===== */

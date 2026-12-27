@@ -1,0 +1,1006 @@
+/*
+ * dcmp.c — DCMP worker protocol skeleton (see include/dcmp.h for scope).
+ *
+ * Pure C11, depends only on the repo's json/log utilities (src/common.c,
+ * src/util.c) and the qwen2 engine (src/qwen2.c) for the GPU-runtime marker
+ * re-verify. Single-threaded step loop; the real WSS transport plugs in
+ * later through dcmp_transport_t.
+ *
+ * Fidelity notes (from the official-client recon, CATATAN.md §12):
+ *   - log lines mirror observed official strings ("Backend unreachable -
+ *     result buffered for redelivery", "Redelivering buffered results",
+ *     "Task refused - the cpu is in use by its owner", "GPU runtime marker
+ *     re-verify", "refusing to answer with simulated output")
+ *   - telemetry fields: cpu_usage, memory_usage, gpu_usage, gpu_memory_usage,
+ *     power_watts (+ POWER_REPORT)
+ *   - tokens travel out-of-band (transport), never in messages or logs
+ */
+#define _GNU_SOURCE
+#include "dcmp.h"
+
+#include <errno.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "eapp.h"
+#include "qwen2.h"
+
+#define DCMP_BACKOFF_MS 5000
+#define DCMP_MSG_CAP 8192
+
+/* ------------------------------------------------------------------ helpers */
+
+static void cfg_set(char *dst, size_t cap, const char *src)
+{
+    if (!dst || cap == 0)
+        return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    snprintf(dst, cap, "%s", src);
+}
+
+/* Minimal JSON string escaping into dst; returns length or -1 on truncation. */
+static int json_escape_into(char *dst, size_t cap, const char *src)
+{
+    size_t o = 0;
+    if (!src)
+        src = "";
+    for (; *src; src++) {
+        unsigned char c = (unsigned char)*src;
+        const char *rep = NULL;
+        char tmp[8];
+        switch (c) {
+        case '"':  rep = "\\\""; break;
+        case '\\': rep = "\\\\"; break;
+        case '\n': rep = "\\n";  break;
+        case '\r': rep = "\\r";  break;
+        case '\t': rep = "\\t";  break;
+        default:
+            if (c < 0x20) {
+                snprintf(tmp, sizeof(tmp), "\\u%04x", c);
+                rep = tmp;
+            } else {
+                if (o + 1 >= cap)
+                    return -1;
+                dst[o++] = (char)c;
+                continue;
+            }
+        }
+        size_t rl = strlen(rep);
+        if (o + rl >= cap)
+            return -1;
+        memcpy(dst + o, rep, rl);
+        o += rl;
+    }
+    dst[o] = '\0';
+    return (int)o;
+}
+
+static long long now_ms(void)
+{
+    return (long long)time_ms();
+}
+
+/* Read first double of /proc/loadavg; returns 0 on failure. */
+static int read_loadavg(double *out)
+{
+    *out = 0;
+    FILE *f = fopen("/proc/loadavg", "r");
+    if (!f)
+        return 0;
+    double v;
+    int ok = (fscanf(f, "%lf", &v) == 1);
+    fclose(f);
+    if (ok)
+        *out = v;
+    return ok;
+}
+
+static long online_cores(void)
+{
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? n : 1;
+}
+
+/* ------------------------------------------------------------------ config */
+
+void dcmp_config_defaults(dcmp_config_t *c)
+{
+    if (!c)
+        return;
+    memset(c, 0, sizeof(*c));
+    cfg_set(c->gate_host, sizeof(c->gate_host), "gate.dcmp.brdtnet.com");
+    c->gate_port = 443;
+    cfg_set(c->engine, sizeof(c->engine), "cpu");
+    c->claim_cpu_cores = (int)online_cores();
+    c->claim_mem_mb = 0; /* filled from meminfo below if possible */
+    c->telemetry_interval_s = 60;
+    c->heartbeat_interval_s = 30;
+    c->r973_threshold_pct = 20;
+    c->probe_verify = 1;
+    cfg_set(c->probe_model_path, sizeof(c->probe_model_path),
+            "tests/data/qwen2_probe.bin");
+    cfg_set(c->result_buffer_path, sizeof(c->result_buffer_path),
+            "dcmp_results.jsonl");
+    cfg_set(c->sdk_token_env, sizeof(c->sdk_token_env), "DCMP_SDK_TOKEN");
+    cfg_set(c->dcmp_token_env, sizeof(c->dcmp_token_env), "DCMP_TOKEN");
+    /* seed mem claim from the host */
+    dcmp_telemetry_t t;
+    if (dcmp_sample_telemetry(c, &t) == 0 && t.mem_total_mb > 0)
+        c->claim_mem_mb = (int)t.mem_total_mb;
+}
+
+int dcmp_config_load_json(dcmp_config_t *c, const char *json_text)
+{
+    if (!c || !json_text)
+        return -1;
+    json_value_t *root = json_parse(json_text);
+    if (!root)
+        return -1;
+    const char *s;
+    int i;
+    if ((s = json_get_string(root, "gate_host")))
+        cfg_set(c->gate_host, sizeof(c->gate_host), s);
+    if ((i = json_get_int(root, "gate_port")))
+        c->gate_port = i;
+    if ((s = json_get_string(root, "device_id")))
+        cfg_set(c->device_id, sizeof(c->device_id), s);
+    if ((s = json_get_string(root, "uuid")))
+        cfg_set(c->uuid, sizeof(c->uuid), s);
+    if ((s = json_get_string(root, "engine")))
+        cfg_set(c->engine, sizeof(c->engine), s);
+    if ((i = json_get_int(root, "claim_cpu_cores")))
+        c->claim_cpu_cores = i;
+    if ((i = json_get_int(root, "claim_mem_mb")))
+        c->claim_mem_mb = i;
+    if (json_get_object(root, "claims") || json_get_int(root, "claim_gpu_present") ||
+        json_get_bool(root, "claim_gpu_present"))
+        c->claim_gpu_present = json_get_bool(root, "claim_gpu_present");
+    if ((s = json_get_string(root, "claim_gpu_name")))
+        cfg_set(c->claim_gpu_name, sizeof(c->claim_gpu_name), s);
+    if ((i = json_get_int(root, "claim_gpu_mem_mb")))
+        c->claim_gpu_mem_mb = i;
+    if ((s = json_get_string(root, "result_buffer_path")))
+        cfg_set(c->result_buffer_path, sizeof(c->result_buffer_path), s);
+    if ((i = json_get_int(root, "telemetry_interval_s")))
+        c->telemetry_interval_s = i;
+    if ((i = json_get_int(root, "heartbeat_interval_s")))
+        c->heartbeat_interval_s = i;
+    if ((i = json_get_int(root, "r973_threshold_pct")))
+        c->r973_threshold_pct = i;
+    if ((s = json_get_string(root, "r973_flag_path")))
+        cfg_set(c->r973_flag_path, sizeof(c->r973_flag_path), s);
+    if (json_get_bool(root, "probe_verify") || json_get_int(root, "probe_verify"))
+        c->probe_verify = json_get_bool(root, "probe_verify");
+    if ((s = json_get_string(root, "probe_model_path")))
+        cfg_set(c->probe_model_path, sizeof(c->probe_model_path), s);
+    if ((s = json_get_string(root, "sdk_token_env")))
+        cfg_set(c->sdk_token_env, sizeof(c->sdk_token_env), s);
+    if ((s = json_get_string(root, "dcmp_token_env")))
+        cfg_set(c->dcmp_token_env, sizeof(c->dcmp_token_env), s);
+    if (json_get_bool(root, "mock_mode") || json_get_int(root, "mock_mode"))
+        c->mock_mode = json_get_bool(root, "mock_mode");
+    json_free(root);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ telemetry */
+
+int dcmp_sample_telemetry(const dcmp_config_t *cfg, dcmp_telemetry_t *t)
+{
+    (void)cfg;
+    if (!t)
+        return -1;
+    memset(t, 0, sizeof(*t));
+
+    double l1 = 0;
+    if (read_loadavg(&l1)) {
+        t->cpu_usage = l1 * 100.0 / (double)online_cores();
+        if (t->cpu_usage < 0)
+            t->cpu_usage = 0;
+        if (t->cpu_usage > 100)
+            t->cpu_usage = 100;
+    }
+
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (f) {
+        char line[256];
+        long total = 0, avail = 0;
+        while (fgets(line, sizeof(line), f)) {
+            char key[32];
+            long val;
+            char unit[16];
+            if (sscanf(line, "%31[^:]: %ld %15s", key, &val, unit) == 3) {
+                if (strcmp(key, "MemTotal") == 0)
+                    total = val;
+                else if (strcmp(key, "MemAvailable") == 0)
+                    avail = val;
+            }
+        }
+        fclose(f);
+        if (total > 0) {
+            t->mem_total_mb = total / 1024;
+            long used = total - (avail > 0 ? avail : 0);
+            if (used < 0)
+                used = 0;
+            t->mem_used_mb = used / 1024;
+            t->mem_usage = (double)used * 100.0 / (double)total;
+        }
+    }
+    /* GPU + power: no sensor in the skeleton — reported as 0 (honest). */
+    return 0;
+}
+
+/* ------------------------------------------------------------------ R-973 owner guard */
+
+int dcmp_r973_owner_busy(const dcmp_config_t *cfg)
+{
+    if (!cfg)
+        return 0;
+    if (cfg->r973_flag_path[0] && access(cfg->r973_flag_path, F_OK) == 0)
+        return 1;
+    double l1 = 0;
+    if (!read_loadavg(&l1))
+        return 0; /* unknown load => do not block on it alone */
+    double pct = l1 * 100.0 / (double)online_cores();
+    return pct >= (double)cfg->r973_threshold_pct;
+}
+
+/* ------------------------------------------------------------------ result buffer */
+
+struct dcmp_result_buf {
+    char *path;
+    char **lines;
+    size_t count;
+    size_t cap;
+};
+
+static void rbuf_rewrite(dcmp_result_buf_t *b)
+{
+    FILE *f = fopen(b->path, "w");
+    if (!f)
+        return;
+    for (size_t i = 0; i < b->count; i++) {
+        fputs(b->lines[i], f);
+        fputc('\n', f);
+    }
+    fclose(f);
+}
+
+dcmp_result_buf_t *dcmp_result_buf_open(const char *path)
+{
+    if (!path || !path[0])
+        return NULL;
+    dcmp_result_buf_t *b = calloc(1, sizeof(*b));
+    if (!b)
+        return NULL;
+    b->path = strdup(path);
+    if (!b->path) {
+        free(b);
+        return NULL;
+    }
+    FILE *f = fopen(path, "r");
+    if (f) {
+        char buf[DCMP_MSG_CAP];
+        while (fgets(buf, sizeof(buf), f)) {
+            size_t n = strlen(buf);
+            while (n && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
+                buf[--n] = '\0';
+            if (n == 0)
+                continue;
+            /* skip corrupt lines (must parse as a JSON object) */
+            json_value_t *probe = json_parse(buf);
+            if (!probe) {
+                log_warn("dcmp: result buffer: skipping corrupt line in %s", path);
+                continue;
+            }
+            json_free(probe);
+            if (b->count == b->cap) {
+                size_t nc = b->cap ? b->cap * 2 : 8;
+                char **nl = realloc(b->lines, nc * sizeof(*nl));
+                if (!nl)
+                    break;
+                b->lines = nl;
+                b->cap = nc;
+            }
+            b->lines[b->count] = strdup(buf);
+            if (!b->lines[b->count])
+                break;
+            b->count++;
+        }
+        fclose(f);
+    }
+    return b;
+}
+
+void dcmp_result_buf_close(dcmp_result_buf_t *b)
+{
+    if (!b)
+        return;
+    for (size_t i = 0; i < b->count; i++)
+        free(b->lines[i]);
+    free(b->lines);
+    free(b->path);
+    free(b);
+}
+
+int dcmp_result_buf_append(dcmp_result_buf_t *b, const char *message_json)
+{
+    if (!b || !message_json || !message_json[0])
+        return -1;
+    /* store as one line: strip embedded newlines */
+    char *line = strdup(message_json);
+    if (!line)
+        return -1;
+    for (char *p = line; *p; p++)
+        if (*p == '\n' || *p == '\r')
+            *p = ' ';
+    if (b->count == b->cap) {
+        size_t nc = b->cap ? b->cap * 2 : 8;
+        char **nl = realloc(b->lines, nc * sizeof(*nl));
+        if (!nl) {
+            free(line);
+            return -1;
+        }
+        b->lines = nl;
+        b->cap = nc;
+    }
+    b->lines[b->count++] = line;
+    rbuf_rewrite(b);
+    return 0;
+}
+
+int dcmp_result_buf_count(dcmp_result_buf_t *b)
+{
+    return b ? (int)b->count : -1;
+}
+
+int dcmp_result_buf_pop(dcmp_result_buf_t *b, char *job_id, size_t jcap,
+                        char *message_out, size_t mcap)
+{
+    if (!b || b->count == 0)
+        return 0;
+    if (job_id && jcap) {
+        job_id[0] = '\0';
+        json_value_t *v = json_parse(b->lines[0]);
+        if (v) {
+            const char *j = json_get_string(v, "job_id");
+            if (j)
+                snprintf(job_id, jcap, "%s", j);
+            json_free(v);
+        }
+    }
+    if (message_out && mcap)
+        snprintf(message_out, mcap, "%s", b->lines[0]);
+    return 1;
+}
+
+int dcmp_result_buf_drop_head(dcmp_result_buf_t *b)
+{
+    if (!b || b->count == 0)
+        return -1;
+    free(b->lines[0]);
+    memmove(&b->lines[0], &b->lines[1], (b->count - 1) * sizeof(*b->lines));
+    b->count--;
+    rbuf_rewrite(b);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ messages */
+
+int dcmp_msg_register(char *buf, size_t cap, const dcmp_config_t *cfg,
+                      const dcmp_telemetry_t *t)
+{
+    if (!buf || !cfg)
+        return -1;
+    char eu[192], ed[256], eg[256];
+    if (json_escape_into(eu, sizeof(eu), cfg->uuid) < 0)
+        return -1;
+    if (json_escape_into(ed, sizeof(ed), cfg->device_id) < 0)
+        return -1;
+    if (json_escape_into(eg, sizeof(eg), cfg->claim_gpu_name) < 0)
+        return -1;
+    int n = snprintf(buf, cap,
+        "{\"type\":\"register\",\"uuid\":\"%s\",\"device_id\":\"%s\","
+        "\"engine\":\"%s\",\"capabilities\":{\"gpu_compute\":%s,"
+        "\"cpu_cores\":%d,\"mem_mb\":%d,\"gpu_name\":\"%s\",\"gpu_mem_mb\":%d},"
+        "\"telemetry\":{\"cpu_usage\":%.2f,\"memory_usage\":%.2f},"
+        "\"ts\":%llu}",
+        eu, ed, cfg->engine,
+        cfg->claim_gpu_present ? "true" : "false",
+        cfg->claim_cpu_cores, cfg->claim_mem_mb, eg, cfg->claim_gpu_mem_mb,
+        t ? t->cpu_usage : 0.0, t ? t->mem_usage : 0.0,
+        (unsigned long long)now_ms());
+    return (n > 0 && (size_t)n < cap) ? n : -1;
+}
+
+int dcmp_msg_task_result(char *buf, size_t cap, const char *job_id,
+                         const char *status, const char *output_json,
+                         const char *engine)
+{
+    if (!buf || !job_id)
+        return -1;
+    char ej[192], es[32], ee[16];
+    if (json_escape_into(ej, sizeof(ej), job_id) < 0)
+        return -1;
+    if (json_escape_into(es, sizeof(es), status ? status : "ok") < 0)
+        return -1;
+    if (json_escape_into(ee, sizeof(ee), engine ? engine : "cpu") < 0)
+        return -1;
+    if (!output_json || !output_json[0])
+        output_json = "null";
+    int n = snprintf(buf, cap,
+        "{\"type\":\"task_result\",\"job_id\":\"%s\",\"status\":\"%s\","
+        "\"output\":%s,\"engine\":\"%s\",\"ts\":%llu}",
+        ej, es, output_json, ee, (unsigned long long)now_ms());
+    return (n > 0 && (size_t)n < cap) ? n : -1;
+}
+
+int dcmp_msg_telemetry(char *buf, size_t cap, const dcmp_telemetry_t *t)
+{
+    if (!buf || !t)
+        return -1;
+    int n = snprintf(buf, cap,
+        "{\"type\":\"usage\",\"cpu_usage\":%.2f,\"memory_usage\":%.2f,"
+        "\"mem_used_mb\":%ld,\"mem_total_mb\":%ld,\"gpu_usage\":%.2f,"
+        "\"gpu_memory_usage\":%ld,\"power_watts\":%.2f,\"ts\":%llu}",
+        t->cpu_usage, t->mem_usage, t->mem_used_mb, t->mem_total_mb,
+        t->gpu_usage, t->gpu_mem_mb, t->power_watts,
+        (unsigned long long)now_ms());
+    return (n > 0 && (size_t)n < cap) ? n : -1;
+}
+
+int dcmp_msg_heartbeat(char *buf, size_t cap, const char *uuid)
+{
+    if (!buf)
+        return -1;
+    char eu[192];
+    if (json_escape_into(eu, sizeof(eu), uuid ? uuid : "") < 0)
+        return -1;
+    int n = snprintf(buf, cap,
+        "{\"type\":\"heartbeat\",\"uuid\":\"%s\",\"ts\":%llu}",
+        eu, (unsigned long long)now_ms());
+    return (n > 0 && (size_t)n < cap) ? n : -1;
+}
+
+int dcmp_msg_ack(char *buf, size_t cap, const char *type, const char *job_id)
+{
+    if (!buf)
+        return -1;
+    char et[64], ej[192];
+    if (json_escape_into(et, sizeof(et), type ? type : "") < 0)
+        return -1;
+    if (json_escape_into(ej, sizeof(ej), job_id ? job_id : "") < 0)
+        return -1;
+    int n = snprintf(buf, cap,
+        "{\"type\":\"cmd_ack\",\"cmd\":\"%s\",\"job_id\":\"%s\","
+        "\"status\":\"ok\",\"ts\":%llu}",
+        et, ej, (unsigned long long)now_ms());
+    return (n > 0 && (size_t)n < cap) ? n : -1;
+}
+
+int dcmp_msg_inbound_type(const char *json, char *type_out, size_t cap,
+                          char *job_id_out, size_t jcap)
+{
+    if (!json || !type_out || cap == 0)
+        return -1;
+    type_out[0] = '\0';
+    if (job_id_out && jcap)
+        job_id_out[0] = '\0';
+    json_value_t *v = json_parse(json);
+    if (!v)
+        return -1;
+    const char *t = json_get_string(v, "type");
+    if (!t || !t[0]) {
+        json_free(v);
+        return -1;
+    }
+    snprintf(type_out, cap, "%s", t);
+    if (job_id_out && jcap) {
+        const char *j = json_get_string(v, "job_id");
+        if (j)
+            snprintf(job_id_out, jcap, "%s", j);
+    }
+    json_free(v);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ marker verify */
+
+int dcmp_marker_verify(const char *model_path)
+{
+    if (!model_path || !model_path[0])
+        return 0;
+    qwen2_model *m = qwen2_model_load(model_path);
+    if (!m) {
+        log_warn("dcmp: marker verify: cannot load %s (%s)", model_path,
+                 strerror(errno));
+        return 0;
+    }
+    int vocab = qwen2_vocab_size(m);
+    int ok = 0;
+    float *logits = vocab > 0 ? malloc((size_t)vocab * sizeof(float)) : NULL;
+    qwen2_ctx *c = logits ? qwen2_ctx_new(m) : NULL;
+    if (c) {
+        const int prompt[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+        if (qwen2_forward(c, prompt, 8, logits) == 0) {
+            int am = qwen2_argmax(logits, vocab);
+            float first = -INFINITY, second = -INFINITY;
+            for (int i = 0; i < vocab; i++) {
+                if (logits[i] > first) {
+                    second = first;
+                    first = logits[i];
+                } else if (logits[i] > second) {
+                    second = logits[i];
+                }
+            }
+            float margin = first - second;
+            ok = (am == 357) && fabsf(margin - 3.84375f) < 0.02f;
+            log_info("dcmp: GPU runtime marker re-verify: %s (argmax=%d margin=%.5f)",
+                     ok ? "PASS" : "FAIL", am, margin);
+        }
+    }
+    if (!ok)
+        log_warn("dcmp: marker verify FAILED — refusing to claim verified gpu engine");
+    qwen2_ctx_free(c);
+    free(logits);
+    qwen2_model_free(m);
+    return ok;
+}
+
+/* ------------------------------------------------------------------ worker */
+
+struct dcmp_worker {
+    dcmp_config_t cfg;
+    dcmp_transport_t tr;
+    dcmp_result_buf_t *rbuf;
+    dcmp_state_t state;
+    volatile int stop_flag;
+    int marker_ok;
+    long long backoff_until;
+    long long last_hb;
+    long long last_tel;
+    int spec_rev;
+    char pool[128];
+    long long tasks_seen;
+    long long results_sent;
+    long long results_buffered_total;
+};
+
+static void gen_uuid(char *dst, size_t cap)
+{
+    unsigned long long seed = (unsigned long long)now_ms() ^
+                              ((unsigned long long)getpid() << 32);
+    srand((unsigned int)(seed & 0xFFFFFFFFu));
+    char hex[32];
+    for (int i = 0; i < 16; i++)
+        hex[i] = "0123456789abcdef"[rand() & 15];
+    hex[16] = '\0';
+    snprintf(dst, cap, "dcmp-%08llx-%s", seed & 0xFFFFFFFFull, hex);
+}
+
+dcmp_worker_t *dcmp_worker_new(const dcmp_config_t *cfg, dcmp_transport_t *tr)
+{
+    if (!cfg)
+        return NULL;
+    dcmp_worker_t *w = calloc(1, sizeof(*w));
+    if (!w)
+        return NULL;
+    w->cfg = *cfg;
+    if (tr)
+        w->tr = *tr;
+    if (!w->cfg.uuid[0])
+        gen_uuid(w->cfg.uuid, sizeof(w->cfg.uuid));
+    w->rbuf = dcmp_result_buf_open(w->cfg.result_buffer_path);
+    if (!w->rbuf)
+        log_warn("dcmp: result buffer %s unavailable (%s) — results will be dropped when offline",
+                 w->cfg.result_buffer_path, strerror(errno));
+    w->state = DCMP_ST_INIT;
+    w->marker_ok = 0;
+    if (w->cfg.probe_verify) {
+        w->marker_ok = dcmp_marker_verify(w->cfg.probe_model_path);
+        if (!w->marker_ok && strcmp(w->cfg.engine, "gpu") == 0) {
+            log_warn("dcmp: engine requested gpu but marker verify failed — demoting to cpu");
+            cfg_set(w->cfg.engine, sizeof(w->cfg.engine), "cpu");
+        }
+    }
+    log_info("dcmp: worker init uuid=%s engine=%s claims(cores=%d mem=%dMB gpu=%s)%s",
+             w->cfg.uuid, w->cfg.engine, w->cfg.claim_cpu_cores,
+             w->cfg.claim_mem_mb, w->cfg.claim_gpu_present ? w->cfg.claim_gpu_name : "none",
+             w->marker_ok ? " [marker verified]" : "");
+    return w;
+}
+
+void dcmp_worker_free(dcmp_worker_t *w)
+{
+    if (!w)
+        return;
+    if (w->tr.destroy && w->tr.ctx)
+        w->tr.destroy(w->tr.ctx);
+    dcmp_result_buf_close(w->rbuf);
+    free(w);
+}
+
+dcmp_state_t dcmp_worker_state(const dcmp_worker_t *w)
+{
+    return w ? w->state : DCMP_ST_INIT;
+}
+
+const dcmp_config_t *dcmp_worker_config(const dcmp_worker_t *w)
+{
+    return w ? &w->cfg : NULL;
+}
+
+void dcmp_worker_stop(dcmp_worker_t *w)
+{
+    if (w)
+        w->stop_flag = 1;
+}
+
+static int w_send(dcmp_worker_t *w, const char *msg)
+{
+    if (!w->tr.send_all || !w->tr.is_open || !w->tr.is_open(w->tr.ctx))
+        return -1;
+    return w->tr.send_all(w->tr.ctx, msg, strlen(msg));
+}
+
+static void w_redeliver(dcmp_worker_t *w)
+{
+    if (!w->rbuf || w->rbuf->count == 0)
+        return;
+    log_info("dcmp: Redelivering buffered results (count=%d)", (int)w->rbuf->count);
+    while (w->rbuf->count > 0) {
+        char job[192], msg[DCMP_MSG_CAP];
+        if (dcmp_result_buf_pop(w->rbuf, job, sizeof(job), msg, sizeof(msg)) != 1)
+            break;
+        if (w_send(w, msg) == 0) {
+            dcmp_result_buf_drop_head(w->rbuf);
+            w->results_sent++;
+        } else {
+            log_warn("dcmp: redelivery send failed; %d result(s) still buffered",
+                     (int)w->rbuf->count);
+            break;
+        }
+    }
+}
+
+static void w_handle_task(dcmp_worker_t *w, const char *job_id)
+{
+    w->tasks_seen++;
+    if (dcmp_r973_owner_busy(&w->cfg)) {
+        log_warn("dcmp: Task refused - the cpu is in use by its owner (R-973): job=%s",
+                 job_id);
+        char ack[512];
+        if (dcmp_msg_ack(ack, sizeof(ack), "task", job_id) > 0)
+            w_send(w, ack);
+        return;
+    }
+    char res[1024];
+    if (w->cfg.mock_mode) {
+        char ej[192];
+        json_escape_into(ej, sizeof(ej), job_id);
+        char out[256];
+        snprintf(out, sizeof(out),
+                 "{\"mock\":true,\"note\":\"labeled mock output — not a real inference result\"}");
+        (void)ej;
+        if (dcmp_msg_task_result(res, sizeof(res), job_id, "ok", out,
+                                 w->marker_ok && w->cfg.claim_gpu_present ? "gpu" : "cpu") > 0) {
+            if (w_send(w, res) == 0) {
+                w->results_sent++;
+                log_info("dcmp: mock task_result sent job=%s", job_id);
+            } else {
+                if (w->rbuf && dcmp_result_buf_append(w->rbuf, res) == 0) {
+                    w->results_buffered_total++;
+                    log_warn("dcmp: Backend unreachable - result buffered for redelivery (buffered=%d)",
+                             dcmp_result_buf_count(w->rbuf));
+                }
+            }
+        }
+    } else {
+        /* Real mode: the task executor is not wired yet. Per the official
+         * client's rule we NEVER fabricate output: defer honestly. */
+        log_info("dcmp: task %s deferred — executor not wired; refusing to answer with simulated output",
+                 job_id);
+        if (dcmp_msg_task_result(res, sizeof(res), job_id, "deferred", "null",
+                                 w->cfg.engine) > 0) {
+            if (w_send(w, res) == 0) {
+                w->results_sent++;
+            } else if (w->rbuf && dcmp_result_buf_append(w->rbuf, res) == 0) {
+                w->results_buffered_total++;
+                log_warn("dcmp: Backend unreachable - result buffered for redelivery (buffered=%d)",
+                         dcmp_result_buf_count(w->rbuf));
+            }
+        }
+    }
+}
+
+static void w_handle_inbound(dcmp_worker_t *w, const char *msg)
+{
+    char type[64], job[192];
+    if (dcmp_msg_inbound_type(msg, type, sizeof(type), job, sizeof(job)) < 0) {
+        log_warn("dcmp: malformed inbound message ignored");
+        return;
+    }
+    if (strcmp(type, "register_ack") == 0) {
+        w->state = DCMP_ST_ACTIVE;
+        log_info("dcmp: register_ack — entering task loop");
+        w_redeliver(w);
+    } else if (strcmp(type, "session_spec") == 0) {
+        json_value_t *v = json_parse(msg);
+        if (v) {
+            w->spec_rev = json_get_int(v, "spec_rev");
+            const char *p = json_get_string(v, "pool");
+            if (p)
+                cfg_set(w->pool, sizeof(w->pool), p);
+            json_free(v);
+        }
+        log_info("dcmp: session_spec rev=%d pool=%s", w->spec_rev, w->pool);
+    } else if (strcmp(type, "task") == 0) {
+        w_handle_task(w, job);
+    } else if (strcmp(type, "cancel_task") == 0) {
+        log_info("dcmp: cancel_task job=%s", job);
+        char ack[512];
+        if (dcmp_msg_ack(ack, sizeof(ack), "cancel_task", job) > 0)
+            w_send(w, ack);
+    } else if (strcmp(type, "request_weights") == 0 ||
+               strcmp(type, "global_weights") == 0 ||
+               strcmp(type, "apply_gradients") == 0) {
+        log_info("dcmp: %s (federated-learning skeleton — logged, no-op)", type);
+        char ack[512];
+        if (dcmp_msg_ack(ack, sizeof(ack), type, job) > 0)
+            w_send(w, ack);
+    } else if (strcmp(type, "usage_request") == 0) {
+        dcmp_telemetry_t t;
+        dcmp_sample_telemetry(&w->cfg, &t);
+        char m[512];
+        if (dcmp_msg_telemetry(m, sizeof(m), &t) > 0)
+            w_send(w, m);
+    } else {
+        log_debug("dcmp: inbound type=%s ignored", type);
+    }
+}
+
+int dcmp_worker_step(dcmp_worker_t *w, int timeout_ms)
+{
+    if (!w || w->stop_flag)
+        return 0;
+    long long now = now_ms();
+
+    int open = w->tr.is_open && w->tr.ctx && w->tr.is_open(w->tr.ctx);
+    if (!open) {
+        if (w->state == DCMP_ST_BACKOFF && now < w->backoff_until)
+            return 0;
+        const char *sdk_env = w->cfg.sdk_token_env[0] ? w->cfg.sdk_token_env : "DCMP_SDK_TOKEN";
+        const char *dcmp_env = w->cfg.dcmp_token_env[0] ? w->cfg.dcmp_token_env : "DCMP_TOKEN";
+        const char *sdk = getenv(sdk_env);
+        const char *dcmp = getenv(dcmp_env);
+        log_info("dcmp: connecting to %s:%d (engine=%s, tokens %s/%s)",
+                 w->cfg.gate_host, w->cfg.gate_port, w->cfg.engine,
+                 sdk ? "present" : "ABSENT", dcmp ? "present" : "ABSENT");
+        if (w->tr.connect &&
+            w->tr.connect(w->tr.ctx, w->cfg.gate_host, w->cfg.gate_port, sdk, dcmp) == 0) {
+            w->state = DCMP_ST_AWAIT_ACK;
+            dcmp_telemetry_t t;
+            dcmp_sample_telemetry(&w->cfg, &t);
+            char reg[2048];
+            if (dcmp_msg_register(reg, sizeof(reg), &w->cfg, &t) > 0) {
+                if (w_send(w, reg) == 0)
+                    log_info("dcmp: register sent (uuid=%s engine=%s)", w->cfg.uuid, w->cfg.engine);
+                else
+                    log_warn("dcmp: register send failed");
+            }
+            w->last_hb = w->last_tel = now;
+        } else {
+            w->state = DCMP_ST_BACKOFF;
+            w->backoff_until = now + DCMP_BACKOFF_MS;
+            log_warn("dcmp: connect failed; backing off %d ms", DCMP_BACKOFF_MS);
+            return 0;
+        }
+    }
+
+    /* drain one inbound message per step */
+    char msg[DCMP_MSG_CAP];
+    int r = w->tr.recv_msg ? w->tr.recv_msg(w->tr.ctx, msg, sizeof(msg) - 1, timeout_ms) : 0;
+    if (r > 0) {
+        msg[r] = '\0';
+        w_handle_inbound(w, msg);
+    } else if (r < 0) {
+        w->state = DCMP_ST_BACKOFF;
+        w->backoff_until = now + DCMP_BACKOFF_MS;
+        log_warn("dcmp: disconnected; backing off %d ms", DCMP_BACKOFF_MS);
+    }
+
+    /* periodic heartbeat + telemetry */
+    now = now_ms();
+    if (w->cfg.heartbeat_interval_s > 0 &&
+        now - w->last_hb >= (long long)w->cfg.heartbeat_interval_s * 1000) {
+        char hb[256];
+        if (dcmp_msg_heartbeat(hb, sizeof(hb), w->cfg.uuid) > 0 && w_send(w, hb) == 0)
+            w->last_hb = now;
+    }
+    if (w->cfg.telemetry_interval_s > 0 &&
+        now - w->last_tel >= (long long)w->cfg.telemetry_interval_s * 1000) {
+        dcmp_telemetry_t t;
+        dcmp_sample_telemetry(&w->cfg, &t);
+        char m[512];
+        if (dcmp_msg_telemetry(m, sizeof(m), &t) > 0 && w_send(w, m) == 0) {
+            w->last_tel = now;
+            log_debug("dcmp: usage sent cpu=%.1f%% mem=%.1f%%", t.cpu_usage, t.mem_usage);
+        }
+    }
+    return 0;
+}
+
+int dcmp_worker_run(dcmp_worker_t *w, int max_steps)
+{
+    if (!w)
+        return -1;
+    int steps = 0;
+    while (!w->stop_flag && (max_steps < 0 || steps < max_steps)) {
+        if (dcmp_worker_step(w, 100) != 0)
+            return -1;
+        steps++;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ self test */
+
+int dcmp_self_test(const dcmp_config_t *cfg, char *report, size_t cap)
+{
+    if (!cfg || !report || cap == 0)
+        return -1;
+    size_t o = 0;
+    int ok_all = 1;
+    char line[512];
+    int n;
+
+#define APPEND(...)                                                             \
+    do {                                                                        \
+        n = snprintf(line, sizeof(line), __VA_ARGS__);                          \
+        if (n > 0 && (size_t)o + (size_t)n < cap) {                             \
+            memcpy(report + o, line, (size_t)n);                                \
+            o += (size_t)n;                                                     \
+        }                                                                       \
+    } while (0)
+
+    report[0] = '\0';
+    APPEND("== dcmp self-test ==\n");
+
+    /* 1. config */
+    APPEND("config: gate=%s:%d engine=%s claims(cores=%d mem=%dMB gpu=%d) r973>=%d%%\n",
+           cfg->gate_host, cfg->gate_port, cfg->engine, cfg->claim_cpu_cores,
+           cfg->claim_mem_mb, cfg->claim_gpu_present, cfg->r973_threshold_pct);
+
+    /* 2. marker verify */
+    if (cfg->probe_model_path[0]) {
+        int mv = dcmp_marker_verify(cfg->probe_model_path);
+        APPEND("marker re-verify: %s (%s)\n", mv ? "PASS" : "FAIL",
+               cfg->probe_model_path);
+        if (!mv)
+            ok_all = 0;
+    } else {
+        APPEND("marker re-verify: SKIPPED (no probe model path)\n");
+    }
+
+    /* 3. result buffer round-trip */
+    {
+        const char *bpath = cfg->result_buffer_path[0] ? cfg->result_buffer_path
+                                                        : "/tmp/dcmp_selftest_results.jsonl";
+        dcmp_result_buf_t *b = dcmp_result_buf_open(bpath);
+        if (!b) {
+            APPEND("result buffer: FAIL (open %s)\n", bpath);
+            ok_all = 0;
+        } else {
+            char m1[512], m2[512];
+            dcmp_msg_task_result(m1, sizeof(m1), "selftest-job-1", "ok",
+                                 "{\"mock\":true}", "cpu");
+            dcmp_msg_task_result(m2, sizeof(m2), "selftest-job-2", "ok",
+                                 "{\"mock\":true}", "cpu");
+            dcmp_result_buf_append(b, m1);
+            dcmp_result_buf_append(b, m2);
+            int cnt = dcmp_result_buf_count(b);
+            char job[192], msg[1024];
+            int p1 = dcmp_result_buf_pop(b, job, sizeof(job), msg, sizeof(msg));
+            int fifo_ok = (p1 == 1) && (strcmp(job, "selftest-job-1") == 0) &&
+                          (strstr(msg, "selftest-job-1") != NULL);
+            dcmp_result_buf_drop_head(b);
+            dcmp_result_buf_pop(b, job, sizeof(job), msg, sizeof(msg));
+            int fifo2 = (strcmp(job, "selftest-job-2") == 0);
+            dcmp_result_buf_drop_head(b);
+            int empty = (dcmp_result_buf_count(b) == 0);
+            APPEND("result buffer: %s (count=%d fifo=%d%d empty=%d)\n",
+                   (cnt == 2 && fifo_ok && fifo2 && empty) ? "PASS" : "FAIL",
+                   cnt, fifo_ok, fifo2, empty);
+            if (!(cnt == 2 && fifo_ok && fifo2 && empty))
+                ok_all = 0;
+            dcmp_result_buf_close(b);
+            remove(bpath);
+        }
+    }
+
+    /* 4. telemetry */
+    {
+        dcmp_telemetry_t t;
+        int rc = dcmp_sample_telemetry(cfg, &t);
+        int tok = (rc == 0) && (t.mem_total_mb > 0) &&
+                  (t.cpu_usage >= 0.0) && (t.cpu_usage <= 100.0);
+        APPEND("telemetry: %s (cpu=%.1f%% mem=%ld/%ldMB gpu=%.1f power=%.1fW)\n",
+               tok ? "PASS" : "FAIL", t.cpu_usage, t.mem_used_mb, t.mem_total_mb,
+               t.gpu_usage, t.power_watts);
+        if (!tok)
+            ok_all = 0;
+    }
+
+    /* 5. R-973 guard */
+    {
+        dcmp_config_t tc = *cfg;
+        tc.r973_flag_path[0] = '\0';
+        tc.r973_threshold_pct = 0;
+        int always = dcmp_r973_owner_busy(&tc);
+        tc.r973_threshold_pct = 101;
+        int never = dcmp_r973_owner_busy(&tc);
+        const char *flag = "/tmp/dcmp_selftest_r973.flag";
+        FILE *f = fopen(flag, "w");
+        if (f)
+            fclose(f);
+        tc.r973_threshold_pct = 101;
+        cfg_set(tc.r973_flag_path, sizeof(tc.r973_flag_path), flag);
+        int flagged = dcmp_r973_owner_busy(&tc);
+        remove(flag);
+        int rok = always && !never && flagged;
+        APPEND("r973 guard: %s (threshold0=%d threshold101=%d flagfile=%d)\n",
+               rok ? "PASS" : "FAIL", always, never, flagged);
+        if (!rok)
+            ok_all = 0;
+    }
+
+    /* 6. token leak check — tokens must never appear in built messages */
+    {
+        setenv("DCMP_TOKEN", "SENTINEL_DCMP_TOKEN_XYZ", 1);
+        setenv("DCMP_SDK_TOKEN", "SENTINEL_SDK_TOKEN_XYZ", 1);
+        dcmp_config_t tc = *cfg;
+        dcmp_telemetry_t t;
+        dcmp_sample_telemetry(&tc, &t);
+        char m[2048];
+        int leak = 0;
+        dcmp_msg_register(m, sizeof(m), &tc, &t);
+        if (strstr(m, "SENTINEL")) leak = 1;
+        dcmp_msg_task_result(m, sizeof(m), "j", "ok", "{}", "cpu");
+        if (strstr(m, "SENTINEL")) leak = 1;
+        dcmp_msg_telemetry(m, sizeof(m), &t);
+        if (strstr(m, "SENTINEL")) leak = 1;
+        dcmp_msg_heartbeat(m, sizeof(m), tc.uuid);
+        if (strstr(m, "SENTINEL")) leak = 1;
+        dcmp_msg_ack(m, sizeof(m), "task", "j");
+        if (strstr(m, "SENTINEL")) leak = 1;
+        APPEND("token hygiene: %s (no sentinel in any built message)\n",
+               leak ? "FAIL" : "PASS");
+        if (leak)
+            ok_all = 0;
+    }
+
+    /* 7. inbound parser */
+    {
+        char type[64], job[192], type2[64], job2[192];
+        int p1 = dcmp_msg_inbound_type(
+            "{\"type\":\"task\",\"job_id\":\"job-9\"}", type, sizeof(type), job, sizeof(job));
+        int p2 = dcmp_msg_inbound_type("not json{{", type2, sizeof(type2), job2, sizeof(job2));
+        int pok = (p1 == 0) && (strcmp(type, "task") == 0) && (strcmp(job, "job-9") == 0) &&
+                  (p2 == -1);
+        APPEND("inbound parser: %s\n", pok ? "PASS" : "FAIL");
+        if (!pok)
+            ok_all = 0;
+    }
+
+    APPEND("== self-test %s ==\n", ok_all ? "PASS" : "FAIL");
+    return ok_all ? 0 : -1;
+}

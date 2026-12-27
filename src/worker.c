@@ -227,6 +227,9 @@ static int assign_worker(worker_t *w, int rotate) {
                                ? g_proxy_use_count[i] : 0;
                 if (pass == 0) {
                     if (p->success <= 0 || used >= PROVEN_SHARE_CAP) continue;
+                    /* proven-US: under an allow-list only exit-verified exits
+                     * count as proven (success may predate verification). */
+                    if (proxy_only_country_active() && !p->exit_verified) continue;
                 } else if (pass < 3 && used > 0) {
                     continue;
                 }
@@ -1870,6 +1873,10 @@ static void maintainer_work(void *arg) {
                                     probe_start + 90000ULL);
                 proxy_pool_filter_countries_deadline(&cand,
                                                      probe_start + 120000ULL);
+                /* Allow-list mode: verify the real exit IPs before merging
+                 * (fail-closed; exit IP can differ from the proxy host IP). */
+                if (proxy_only_country_active())
+                    proxy_pool_verify_exit_geo(&cand, time_ms() + 60000ULL);
                 if (!daemon_shutting_down()) {
                     pthread_mutex_lock(&g_proxy_list_mutex);
                     /* Persist every successful background fill (first fill or
@@ -1912,6 +1919,8 @@ static void maintainer_work(void *arg) {
         memset(&fresh, 0, sizeof(fresh));
         if (proxy_pool_load(EAPP_PROXY_FILE, &fresh) > 0) {
             proxy_pool_filter_countries(&fresh);
+            if (proxy_only_country_active())
+                proxy_pool_verify_exit_geo(&fresh, time_ms() + 45000ULL);
             if (!daemon_shutting_down()) {
                 pthread_mutex_lock(&g_proxy_list_mutex);
                 for (size_t i = 0; i < fresh.count; i++) {

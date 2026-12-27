@@ -432,6 +432,130 @@ int proxy_only_country_active(void) {
     return g_only_country[0] != '\0';
 }
 
+/* ------------------------------------------------------------------ exit geo
+ * verification
+
+ * The host-IP geo filter resolves the proxy's host address, but on gateways
+ * and chained relays the host IP is not necessarily the EXIT IP that EarnApp
+ * sees. These helpers query an IP-echo service (ip-api.com/json/ = caller's
+ * own IP + country, one request) THROUGH the proxy and enforce the allow-list
+ * fail-closed on the observed exit. */
+
+static proxy_exit_geo_fn g_exit_geo_hook = NULL;
+
+void proxy_set_exit_geo_test_hook(proxy_exit_geo_fn fn) {
+    g_exit_geo_hook = fn;
+}
+
+int proxy_exit_geo_parse_body(const char *body, char cc_out[3], char ip_out[46]) {
+    if (!body || !cc_out || !ip_out) return -1;
+    cc_out[0] = '\0';
+    ip_out[0] = '\0';
+    json_value_t *v = json_parse(body);
+    if (!v) return -1;
+    int rc = -1;
+    const char *status = json_get_string(v, "status");
+    if (status && strcmp(status, "success") == 0) {
+        const char *cc = json_get_string(v, "countryCode");
+        const char *ip = json_get_string(v, "query");
+        char norm[3];
+        if (cc && ip && ip[0] && strlen(ip) < 46 &&
+            proxy_validate_country(cc, norm) == 0) {
+            cc_out[0] = norm[0];
+            cc_out[1] = norm[1];
+            cc_out[2] = '\0';
+            snprintf(ip_out, 46, "%s", ip);
+            rc = 0;
+        }
+    }
+    json_free(v);
+    return rc;
+}
+
+int proxy_exit_geo_check(proxy_t *p, char cc_out[3], char ip_out[46], int timeout_sec) {
+    if (!p) return -1;
+    if (cc_out) cc_out[0] = '\0';
+    if (ip_out) ip_out[0] = '\0';
+    if (g_exit_geo_hook) return g_exit_geo_hook(p, cc_out, ip_out);
+    if (!proxy_host_valid(p->host) || p->port == 0) return -1;
+    if (daemon_shutting_down()) return -1;
+    proxy_route_t route = {
+        .type = p->type,
+        .host = p->host,
+        .port = p->port,
+        .user = p->user[0] ? p->user : NULL,
+        .pass = p->pass[0] ? p->pass : NULL,
+    };
+    tls_ctx_t *ctx = tls_ctx_create(1, 1);
+    if (!ctx) return -1;
+    tls_conn_t *conn = proxy_tls_dial(ctx, &route, "ip-api.com", "ip-api.com", 443,
+                                      timeout_sec > 0 ? timeout_sec : 8);
+    int rc = -1;
+    if (conn) {
+        http_resp_t resp;
+        memset(&resp, 0, sizeof(resp));
+        if (http_request(conn, "GET", "/json/", "ip-api.com", NULL, NULL, 0,
+                         EAPP_UA, &resp) == 0 &&
+            resp.status_code == 200 && resp.body.len > 0 && resp.body.len < 4096) {
+            char body[4096];
+            memcpy(body, resp.body.data, resp.body.len);
+            body[resp.body.len] = '\0';
+            rc = proxy_exit_geo_parse_body(body, cc_out, ip_out);
+        }
+        http_resp_free(&resp);
+        tls_close(conn);
+    }
+    tls_ctx_free(ctx);
+    return rc;
+}
+
+int proxy_pool_verify_exit_geo(proxy_pool_t *pool, uint64_t deadline_ms) {
+    if (!pool) return -1;
+    int dropped = 0;
+    const int allowlist = proxy_only_country_active();
+    char want[3] = {0};
+    if (allowlist) memcpy(want, g_only_country, sizeof(want));
+    for (size_t i = 0; i < pool->count; i++) {
+        if (deadline_ms && (long long)time_ms() >= (long long)deadline_ms) break;
+        proxy_t *p = &pool->proxies[i];
+        if (!p->alive || p->banned) continue;
+        char cc[3] = {0}, ip[46] = {0};
+        if (proxy_exit_geo_check(p, cc, ip, 8) == 0) {
+            p->exit_verified = 1;
+            snprintf(p->exit_ip, sizeof(p->exit_ip), "%s", ip);
+            if (proxy_country_blocked(cc)) {
+                log_warn("Proxy %s:%u exit %s country %s is blocked — dropped",
+                         p->host, p->port, ip, cc);
+                p->alive = 0;
+                p->exit_verified = 0;
+                dropped++;
+            } else if (allowlist && (cc[0] != want[0] || cc[1] != want[1])) {
+                log_warn("Proxy %s:%u exit %s country %s != allow-list %s — dropped (fail-closed)",
+                         p->host, p->port, ip, cc, want);
+                p->alive = 0;
+                p->exit_verified = 0;
+                dropped++;
+            } else {
+                log_debug("Proxy %s:%u exit verified %s (%s)", p->host, p->port, ip, cc);
+            }
+        } else if (allowlist) {
+            /* Fail-closed under allow-list: an unverifiable exit cannot be
+             * proven to sit in the required country. */
+            log_warn("Proxy %s:%u exit geo unverifiable under allow-list — dropped",
+                     p->host, p->port);
+            p->alive = 0;
+            p->exit_verified = 0;
+            dropped++;
+        } else {
+            log_debug("Proxy %s:%u exit geo lookup failed — kept (best-effort)",
+                      p->host, p->port);
+        }
+    }
+    if (dropped)
+        log_info("Exit geo verification: %d proxy(es) dropped", dropped);
+    return dropped;
+}
+
 /* Best-effort country targeting for source URLs. When an allow-list is active,
  * rewrite the source families that accept a country filter (proxyscrape
  * country=all, geonode/proxy-list.download/hproxy country=) so the fetch

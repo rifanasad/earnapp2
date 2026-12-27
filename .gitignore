@@ -1,6 +1,9 @@
 # build artifacts
 obj/
 earnappd
+dcmpd
+tests/run_qwen2_tests
+tests/run_dcmp_tests
 
 # live state / credentials (never commit)
 nodes.txt

@@ -3133,6 +3133,92 @@ static void test_proxy_validation(void) {
     CHECK(proxy_country_blocked("US") == 0, "default policy restored after clear");
 }
 
+/* ===== Exit geo verification (hook-based, offline) ===== */
+
+static int g_egv_hook_calls;
+
+static int egv_mock_lookup(proxy_t *p, char cc[3], char ip[46]) {
+    g_egv_hook_calls++;
+    if (strstr(p->host, "us-ok"))       { snprintf(cc, 3, "US"); snprintf(ip, 46, "203.0.113.1"); return 0; }
+    if (strstr(p->host, "id-exit"))     { snprintf(cc, 3, "ID"); snprintf(ip, 46, "203.0.113.2"); return 0; }
+    if (strstr(p->host, "sg-mismatch")) { snprintf(cc, 3, "SG"); snprintf(ip, 46, "203.0.113.3"); return 0; }
+    return -1; /* unverifiable */
+}
+
+static void egv_reset_pool(proxy_t *arr, proxy_pool_t *pool) {
+    memset(arr, 0, sizeof(proxy_t) * 5);
+    memset(pool, 0, sizeof(*pool));
+    pool->proxies = arr;
+    pool->count = 5;
+    static const char *hosts[5] = {
+        "us-ok.example", "id-exit.example", "sg-mismatch.example",
+        "verif.example", "banned.example",
+    };
+    for (int i = 0; i < 5; i++) {
+        snprintf(arr[i].host, sizeof(arr[i].host), "%s", hosts[i]);
+        arr[i].port = 8080;
+        arr[i].alive = 1;
+        arr[i].banned = (i == 4);
+    }
+}
+
+static void test_exit_geo_verification(void) {
+    /* 1. body parser */
+    char cc[3] = {0}, ip[46] = {0};
+    CHECK(proxy_exit_geo_parse_body(
+            "{\"status\":\"success\",\"country\":\"United States\","
+            "\"countryCode\":\"US\",\"query\":\"8.8.8.8\"}", cc, ip) == 0 &&
+          strcmp(cc, "US") == 0 && strcmp(ip, "8.8.8.8") == 0,
+          "parses ip-api success payload");
+    CHECK(proxy_exit_geo_parse_body(
+            "{\"status\":\"fail\",\"message\":\"reserved range\",\"query\":\"\"}",
+            cc, ip) == -1,
+          "rejects status=fail");
+    CHECK(proxy_exit_geo_parse_body("garbage{", cc, ip) == -1, "rejects garbage");
+    CHECK(proxy_exit_geo_parse_body(NULL, cc, ip) == -1, "rejects NULL");
+    CHECK(proxy_exit_geo_parse_body(
+            "{\"status\":\"success\",\"countryCode\":\"XX\",\"query\":\"1.2.3.4\"}",
+            cc, ip) == -1,
+          "rejects non-ISO country");
+
+    /* 2. pool pass under allow-list US (fail-closed) */
+    static proxy_t arr[5];
+    proxy_pool_t pool;
+    egv_reset_pool(arr, &pool);
+    g_egv_hook_calls = 0;
+    proxy_set_exit_geo_test_hook(egv_mock_lookup);
+    CHECK(proxy_set_only_country("US") == 0, "allow-list US set");
+    int dropped = proxy_pool_verify_exit_geo(&pool, 0);
+    CHECK(dropped == 3,
+          "allow-list: dropped id-exit + sg-mismatch + unverifiable (got %d)", dropped);
+    CHECK(arr[0].alive == 1 && arr[0].exit_verified == 1 &&
+          strcmp(arr[0].exit_ip, "203.0.113.1") == 0,
+          "US exit kept + verified + exit_ip recorded");
+    CHECK(arr[1].alive == 0 && arr[1].exit_verified == 0,
+          "blocked-country exit dropped");
+    CHECK(arr[2].alive == 0, "allow-list mismatch dropped (fail-closed)");
+    CHECK(arr[3].alive == 0, "unverifiable exit dropped (fail-closed)");
+    CHECK(arr[4].alive == 1 && arr[4].banned == 1, "banned entry untouched");
+    CHECK(g_egv_hook_calls == 4,
+          "hook called once per alive non-banned proxy (got %d)", g_egv_hook_calls);
+
+    /* 3. best-effort without allow-list */
+    egv_reset_pool(arr, &pool);
+    g_egv_hook_calls = 0;
+    CHECK(proxy_set_only_country(NULL) == 0, "allow-list cleared");
+    dropped = proxy_pool_verify_exit_geo(&pool, 0);
+    CHECK(arr[0].alive == 1 && arr[0].exit_verified == 1, "US exit verified");
+    CHECK(arr[1].alive == 0, "blocked ID exit still dropped (best-effort)");
+    CHECK(arr[2].alive == 1 && arr[2].exit_verified == 1,
+          "SG mismatch kept when no allow-list");
+    CHECK(arr[3].alive == 1 && arr[3].exit_verified == 0,
+          "unverifiable kept (best-effort)");
+    CHECK(dropped == 1, "best-effort: only the blocked exit dropped (got %d)", dropped);
+
+    proxy_set_exit_geo_test_hook(NULL);
+    CHECK(proxy_only_country_active() == 0, "policy clean after tests");
+}
+
 /* ===== Proxy URL parsing and credential encoding ===== */
 
 static void test_proxy_url_parse(void) {
@@ -4588,6 +4674,7 @@ int main(void) {
     test_async_dialer();
     test_status_module();
     test_proxy_validation();
+    test_exit_geo_verification();
     test_proxy_url_parse();
     test_provider_metadata_kept();
     test_proxy_pool_ops();
