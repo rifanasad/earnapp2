@@ -159,3 +159,4 @@ jobs:
           # The daemon migrates the CWD registry into its state dir; remove
           # that copy too (the runner VM is ephemeral, but be thorough).
           rm -rf "$HOME/.earnapp"
+# (mirror reindex probe)
