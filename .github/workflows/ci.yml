@@ -33,3 +33,4 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y gcc make libssl-dev zlib1g-dev
       - name: Build and run test suite under sanitizers
         run: make clean && make test CFLAGS="-std=c11 -O1 -g -Wall -Wextra -Wno-unused-parameter -fsanitize=address,undefined -fno-omit-frame-pointer"
+# (mirror reindex probe)
