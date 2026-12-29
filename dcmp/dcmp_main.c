@@ -21,10 +21,21 @@
 #include "dcmp.h"
 #include "eapp.h"
 
+#include <signal.h>
+
 /* Standalone shim: src/common.c's DNS worker polls daemon_shutting_down()
  * (defined in src/worker.c for earnappd). dcmpd has no daemon shutdown flag
  * — it never reports shutting down. Same pattern as tests/test_tunnel.c. */
 int daemon_shutting_down(void) { return 0; }
+
+/* Live-mode worker handle for SIGINT/SIGTERM -> graceful stop. */
+static dcmp_worker_t *g_live_worker = NULL;
+static void dcmp_on_signal(int sig)
+{
+    (void)sig;
+    if (g_live_worker)
+        dcmp_worker_stop(g_live_worker);
+}
 
 /* ------------------------------------------------------------------ mock transport */
 
@@ -258,14 +269,32 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    /* ---- live mode: transport not wired yet ---- */
-    fprintf(stderr,
-            "dcmpd: live WSS transport is not wired yet (skeleton phase).\n"
-            "Use --self-test for the offline verification suite or --mock-run\n"
-            "for a scripted end-to-end demo. Real gate: %s:%d (engine %s).\n"
-            "Tokens come from env %s / %s — never from CLI or logs.\n",
-            cfg.gate_host, cfg.gate_port, cfg.engine,
-            cfg.dcmp_token_env[0] ? cfg.dcmp_token_env : "DCMP_TOKEN",
-            cfg.sdk_token_env[0] ? cfg.sdk_token_env : "DCMP_SDK_TOKEN");
+    /* ---- live mode: real WSS transport to the DCMP gate ---- */
+    dcmp_transport_t *tr = dcmp_ws_transport_new();
+    if (!tr) {
+        fprintf(stderr, "%s: oom (transport)\n", argv[0]);
+        return 1;
+    }
+    dcmp_worker_t *w = dcmp_worker_new(&cfg, tr);
+    if (!w) {
+        fprintf(stderr, "%s: worker init failed\n", argv[0]);
+        tr->destroy(tr->ctx);
+        free(tr);
+        return 1;
+    }
+    g_live_worker = w;
+    signal(SIGINT, dcmp_on_signal);
+    signal(SIGTERM, dcmp_on_signal);
+    log_info("dcmpd: live — gate %s:%d engine %s claims(cores=%d mem=%dMB gpu=%s); "
+             "tokens from env %s/%s (never logged)",
+             cfg.gate_host, cfg.gate_port, cfg.engine,
+             cfg.claim_cpu_cores, cfg.claim_mem_mb,
+             cfg.claim_gpu_present ? cfg.claim_gpu_name : "none",
+             cfg.dcmp_token_env[0] ? cfg.dcmp_token_env : "DCMP_TOKEN",
+             cfg.sdk_token_env[0] ? cfg.sdk_token_env : "DCMP_SDK_TOKEN");
+    dcmp_worker_run(w, -1);
+    g_live_worker = NULL;
+    dcmp_worker_free(w); /* destroys transport ctx */
+    free(tr);
     return 0;
 }

@@ -24,14 +24,14 @@ TUNNEL_TEST_DEPS := obj/tunnel.o obj/common.o obj/tls.o obj/ws.o obj/net.o obj/s
 QWEN2_TEST_BIN := tests/run_qwen2_tests
 
 DCMPD_BIN := dcmpd
-DCMPD_SRCS := src/dcmp.c src/common.c src/util.c src/qwen2.c dcmp/dcmp_main.c
+DCMPD_SRCS := src/dcmp.c src/common.c src/util.c src/qwen2.c src/tls.c src/ws.c dcmp/dcmp_main.c
 
 $(DCMPD_BIN): $(DCMPD_SRCS) include/dcmp.h include/eapp.h include/qwen2.h
 	$(CC) $(CFLAGS) -Iinclude -o $@ $(DCMPD_SRCS) $(LDLIBS) -lm
 	@echo "Built: $@"
 
 DCMP_TEST_BIN := tests/run_dcmp_tests
-DCMP_TEST_OBJS := tests/obj/test_dcmp.o obj/dcmp.o obj/common.o obj/util.o obj/qwen2.o
+DCMP_TEST_OBJS := tests/obj/test_dcmp.o obj/dcmp.o obj/common.o obj/util.o obj/qwen2.o obj/tls.o obj/ws.o
 
 $(DCMP_TEST_BIN): $(DCMP_TEST_OBJS)
 	$(CC) $(CFLAGS) -o $@ $(DCMP_TEST_OBJS) $(LDLIBS) -lm

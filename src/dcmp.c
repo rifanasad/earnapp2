@@ -31,6 +31,10 @@
 #include "eapp.h"
 #include "qwen2.h"
 
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+#include <openssl/sha.h>
+
 #define DCMP_BACKOFF_MS 5000
 #define DCMP_MSG_CAP 8192
 
@@ -128,7 +132,7 @@ void dcmp_config_defaults(dcmp_config_t *c)
     if (!c)
         return;
     memset(c, 0, sizeof(*c));
-    cfg_set(c->gate_host, sizeof(c->gate_host), "gate.dcmp.brdtnet.com");
+    cfg_set(c->gate_host, sizeof(c->gate_host), "gate.dcmp.brightdata.com");
     c->gate_port = 443;
     cfg_set(c->engine, sizeof(c->engine), "cpu");
     c->claim_cpu_cores = (int)online_cores();
@@ -522,6 +526,201 @@ int dcmp_msg_inbound_type(const char *json, char *type_out, size_t cap,
     }
     json_free(v);
     return 0;
+}
+
+/* ------------------------------------------------------------------ real WSS transport
+ *
+ * Manual WebSocket upgrade to gate.dcmp.brightdata.com. ws_handshake() hardcodes
+ * the EarnApp UA (EAPP_UA) and carries no custom headers, so DCMP builds its own
+ * upgrade request: UA "dcmp-sdk/1" (matches the official client) plus the
+ * X-DCMP-Token / X-SDK-Token headers (tokens stay out-of-band, never logged).
+ * TLS rides the repo's tls.c; post-upgrade framing reuses ws.c (ws_send_frame /
+ * ws_recv_frame). Coalesced bytes after the upgrade headers are stashed in
+ * conn->ws_pending exactly like ws_handshake(), so ws_recv_frame consumes them.
+ */
+
+#define DCMP_UA      "dcmp-sdk/1"
+#define DCMP_WS_GUID "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+typedef struct {
+    tls_ctx_t  *ctx;
+    tls_conn_t *conn;
+} dcmp_ws_ctx_t;
+
+static int dcmp_ws_b64(const unsigned char *in, size_t len, char *out, size_t cap)
+{
+    size_t need = ((len + 2) / 3) * 4 + 1; /* EVP_EncodeBlock output + NUL */
+    if (cap < need)
+        return -1;
+    int n = EVP_EncodeBlock((unsigned char *)out, in, (int)len);
+    return (n >= 0 && (size_t)n < cap) ? n : -1;
+}
+
+static int dcmp_ws_connect(void *vctx, const char *host, int port,
+                           const char *sdk_token, const char *dcmp_token)
+{
+    dcmp_ws_ctx_t *c = (dcmp_ws_ctx_t *)vctx;
+    if (!c || !host || !host[0] || port <= 0)
+        return -1;
+    c->ctx = tls_ctx_create(1, 0); /* verify hostname; DCMP uses no SPKI pins */
+    if (!c->ctx)
+        return -1;
+    c->conn = tls_connect(c->ctx, host, (uint16_t)port, 20);
+    if (!c->conn) {
+        tls_ctx_free(c->ctx);
+        c->ctx = NULL;
+        return -1;
+    }
+
+    /* --- WebSocket upgrade key + expected Sec-WebSocket-Accept --- */
+    unsigned char key_bytes[16];
+    if (RAND_bytes(key_bytes, sizeof(key_bytes)) != 1)
+        goto fail;
+    char key[32];
+    if (dcmp_ws_b64(key_bytes, sizeof(key_bytes), key, sizeof(key)) < 0)
+        goto fail;
+    char combined[80];
+    size_t kl = strlen(key), gl = strlen(DCMP_WS_GUID);
+    if (kl + gl + 1 > sizeof(combined))
+        goto fail;
+    memcpy(combined, key, kl);
+    memcpy(combined + kl, DCMP_WS_GUID, gl);
+    unsigned char sha[SHA_DIGEST_LENGTH];
+    if (SHA1((const unsigned char *)combined, kl + gl, sha) == NULL)
+        goto fail;
+    char expected_accept[32];
+    if (dcmp_ws_b64(sha, sizeof(sha), expected_accept, sizeof(expected_accept)) < 0)
+        goto fail;
+
+    /* --- upgrade request (buf_append_str/_append return 0 on success) --- */
+    buf_t req;
+    if (buf_init(&req, 640) != 0)
+        goto fail;
+    int ok = (buf_append_str(&req, "GET / HTTP/1.1\r\nHost: ") == 0 &&
+              buf_append_str(&req, host) == 0 &&
+              buf_append_str(&req, "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                                   "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ") == 0 &&
+              buf_append_str(&req, key) == 0 &&
+              buf_append_str(&req, "\r\nUser-Agent: " DCMP_UA "\r\n") == 0);
+    if (ok && dcmp_token && dcmp_token[0])
+        ok = (buf_append_str(&req, "X-DCMP-Token: ") == 0 &&
+              buf_append_str(&req, dcmp_token) == 0 &&
+              buf_append_str(&req, "\r\n") == 0);
+    if (ok && sdk_token && sdk_token[0])
+        ok = (buf_append_str(&req, "X-SDK-Token: ") == 0 &&
+              buf_append_str(&req, sdk_token) == 0 &&
+              buf_append_str(&req, "\r\n") == 0);
+    if (ok)
+        ok = (buf_append_str(&req, "\r\n") == 0);
+    if (!ok || tls_write(c->conn, req.data, req.len) != (int)req.len) {
+        buf_free(&req);
+        goto fail;
+    }
+    buf_free(&req);
+
+    /* --- read + validate the 101 upgrade response --- */
+    buf_t resp;
+    if (buf_init(&resp, 2048) != 0)
+        goto fail;
+    int got = tls_read_until(c->conn, &resp, "\r\n\r\n", 8192);
+    if (got < 0) {
+        buf_free(&resp);
+        goto fail;
+    }
+    int is101 = memmem(resp.data, resp.len, "101", 3) != NULL;
+    int accept_ok = memmem(resp.data, resp.len, expected_accept,
+                           strlen(expected_accept)) != NULL;
+    if (!is101 || !accept_ok) {
+        log_warn("dcmp ws: unexpected upgrade response (101=%d accept=%d)", is101, accept_ok);
+        buf_free(&resp);
+        goto fail;
+    }
+    char *hdr_end = (char *)memmem(resp.data, resp.len, "\r\n\r\n", 4);
+    if (hdr_end) {
+        size_t off = (size_t)(hdr_end - (char *)resp.data) + 4;
+        if (resp.len > off &&
+            buf_append(&c->conn->ws_pending, resp.data + off, resp.len - off) != 0) {
+            buf_free(&resp);
+            goto fail;
+        }
+    }
+    buf_free(&resp);
+    log_info("dcmp: WSS connected to %s:%d (UA %s)", host, port, DCMP_UA);
+    return 0;
+
+fail:
+    if (c->conn) { tls_close(c->conn); c->conn = NULL; }
+    if (c->ctx)  { tls_ctx_free(c->ctx); c->ctx = NULL; }
+    return -1;
+}
+
+static int dcmp_ws_send(void *vctx, const char *data, size_t len)
+{
+    dcmp_ws_ctx_t *c = (dcmp_ws_ctx_t *)vctx;
+    if (!c || !c->conn || !data)
+        return -1;
+    return ws_send_frame(c->conn, 0x1, data, len) > 0 ? 0 : -1;
+}
+
+static int dcmp_ws_recv(void *vctx, char *buf, size_t cap, int timeout_ms)
+{
+    dcmp_ws_ctx_t *c = (dcmp_ws_ctx_t *)vctx;
+    if (!c || !c->conn || !buf || cap == 0)
+        return -1;
+    int opcode = 0;
+    buf_t pay;
+    memset(&pay, 0, sizeof(pay));
+    int r = ws_recv_frame(c->conn, &opcode, &pay, timeout_ms > 0 ? timeout_ms / 1000 : 0);
+    if (r > 0 && pay.data) {
+        if (opcode == 0x8) {           /* close frame */
+            buf_free(&pay);
+            return -1;
+        }
+        size_t copy = ((size_t)r < cap - 1) ? (size_t)r : cap - 1;
+        memcpy(buf, pay.data, copy);
+        buf[copy] = '\0';
+        buf_free(&pay);
+        return (int)copy;
+    }
+    if (pay.data)
+        buf_free(&pay);
+    /* r == 0 or -2 (idle timeout) => 0; other negative => error/disconnect */
+    return (r < 0 && r != -2) ? -1 : 0;
+}
+
+static int dcmp_ws_is_open(void *vctx)
+{
+    dcmp_ws_ctx_t *c = (dcmp_ws_ctx_t *)vctx;
+    return (c && c->conn) ? 1 : 0;
+}
+
+static void dcmp_ws_destroy(void *vctx)
+{
+    dcmp_ws_ctx_t *c = (dcmp_ws_ctx_t *)vctx;
+    if (!c)
+        return;
+    if (c->conn) { tls_close(c->conn); c->conn = NULL; }
+    if (c->ctx)  { tls_ctx_free(c->ctx); c->ctx = NULL; }
+    free(c);
+}
+
+dcmp_transport_t *dcmp_ws_transport_new(void)
+{
+    dcmp_ws_ctx_t *c = calloc(1, sizeof(*c));
+    if (!c)
+        return NULL;
+    dcmp_transport_t *t = calloc(1, sizeof(*t));
+    if (!t) {
+        free(c);
+        return NULL;
+    }
+    t->ctx       = c;
+    t->connect   = dcmp_ws_connect;
+    t->send_all  = dcmp_ws_send;
+    t->recv_msg  = dcmp_ws_recv;
+    t->is_open   = dcmp_ws_is_open;
+    t->destroy   = dcmp_ws_destroy;
+    return t;
 }
 
 /* ------------------------------------------------------------------ marker verify */
@@ -953,6 +1152,9 @@ int dcmp_self_test(const dcmp_config_t *cfg, char *report, size_t cap)
 
     /* 5. R-973 guard */
     {
+        /* Deterministic: pin loadavg so the threshold-boundary checks don't
+         * depend on real machine load (a busy host can exceed 101%). */
+        dcmp_set_loadavg_override(1.0);
         dcmp_config_t tc = *cfg;
         tc.r973_flag_path[0] = '\0';
         tc.r973_threshold_pct = 0;
@@ -968,6 +1170,7 @@ int dcmp_self_test(const dcmp_config_t *cfg, char *report, size_t cap)
         int flagged = dcmp_r973_owner_busy(&tc);
         remove(flag);
         int rok = always && !never && flagged;
+        dcmp_set_loadavg_override(-1.0); /* restore real /proc/loadavg reads */
         APPEND("r973 guard: %s (threshold0=%d threshold101=%d flagfile=%d)\n",
                rok ? "PASS" : "FAIL", always, never, flagged);
         if (!rok)

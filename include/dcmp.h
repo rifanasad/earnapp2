@@ -84,6 +84,11 @@ typedef struct dcmp_transport {
     void (*destroy)(void *ctx);
 } dcmp_transport_t;
 
+/* Real WSS transport: manual WebSocket upgrade to the DCMP gate with
+ * UA "dcmp-sdk/1" + X-DCMP-Token / X-SDK-Token headers (tokens out-of-band).
+ * Returns a heap-allocated transport; freed via its destroy() callback. */
+dcmp_transport_t *dcmp_ws_transport_new(void);
+
 /* ------------------------------------------------------------------ worker */
 
 typedef enum {

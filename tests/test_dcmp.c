@@ -117,7 +117,7 @@ static void test_config(void)
     printf("[config]\n");
     dcmp_config_t c;
     dcmp_config_defaults(&c);
-    CHECK(strcmp(c.gate_host, "gate.dcmp.brdtnet.com") == 0, "default gate host");
+    CHECK(strcmp(c.gate_host, "gate.dcmp.brightdata.com") == 0, "default gate host");
     CHECK(c.gate_port == 443, "default gate port 443");
     CHECK(strcmp(c.engine, "cpu") == 0, "default engine cpu");
     CHECK(c.r973_threshold_pct == 20, "default r973 threshold 20");
