@@ -145,6 +145,9 @@ int dcmp_sample_telemetry(const dcmp_config_t *cfg, dcmp_telemetry_t *t);
 
 /* R-973 owner guard: 1 => owner busy (yield tasks), 0 => idle. */
 int dcmp_r973_owner_busy(const dcmp_config_t *cfg);
+/* Test hook: v >= 0 overrides /proc/loadavg reads (deterministic tests on
+ * loaded machines); v < 0 (default) restores real /proc/loadavg reads. */
+void dcmp_set_loadavg_override(double v);
 
 /* Message builders — return bytes written (excluding NUL), or -1 on truncation.
  * None of them ever embed tokens. */

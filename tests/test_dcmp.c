@@ -415,6 +415,10 @@ int main(int argc, char **argv)
 {
     const char *model = (argc > 1) ? argv[1] : "tests/data/qwen2_probe.bin";
     log_init(LOG_WARN); /* keep test output clean */
+    /* Deterministic load for r973/telemetry/self-test boundary checks: real
+     * /proc/loadavg makes "threshold 101 => never busy" flaky on loaded
+     * machines (e.g. a running daemon's 128-thread test phase). */
+    dcmp_set_loadavg_override(1.0);
     printf("dcmp offline unit tests — model: %s\n\n", model);
 
     test_config();

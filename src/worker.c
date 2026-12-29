@@ -1812,6 +1812,8 @@ typedef struct maintainer {
     eapp_loop_t *loop;
     uint64_t timer_id;
     int busy;              /* loop thread only */
+    uint64_t busy_since_ms;/* loop thread only; stuck-job watchdog anchor */
+    uint64_t gen;          /* loop thread only; job generation guard */
     uint64_t next_run_ms;  /* loop thread only */
     /* work-job private (serialized by busy) */
     uint64_t last_refill;
@@ -1826,7 +1828,14 @@ static maintainer_t *g_maint = NULL;
 typedef struct {
     maintainer_t *m;
     uint64_t next_run_ms;
+    uint64_t gen;          /* stamped at submit; done only clears busy if current */
 } maint_job_t;
+
+/* A legitimate refill cycle is bounded (fetch 60s + test 90s + geo 120s +
+ * exit-geo 60s ~= 330s worst case). A job still busy past this means its
+ * completion path was lost (e.g. a blocking call hung without a deadline);
+ * re-arm instead of letting the fleet go silent forever. */
+#define MAINT_STUCK_MS 420000ULL
 
 static void maintainer_work(void *arg) {
     maint_job_t *job = (maint_job_t *)arg;
@@ -2016,27 +2025,44 @@ static void maintainer_work(void *arg) {
 static void maintainer_done(void *arg) {
     maint_job_t *job = (maint_job_t *)arg;
     maintainer_t *m = job->m;
-    m->next_run_ms = job->next_run_ms;
-    m->busy = 0;
+    if (job->gen == m->gen) {
+        /* only the current generation may clear the busy flag */
+        m->next_run_ms = job->next_run_ms;
+        m->busy = 0;
+        m->busy_since_ms = 0;
+    }
+    /* stale completion (watchdog already re-armed): drop, touch no state */
     free(job);
 }
 
 static void maintainer_tick_cb(void *arg) {
     maintainer_t *m = (maintainer_t *)arg;
-    if (daemon_shutting_down() || m->busy) return;
     uint64_t now = time_ms();
+    if (m->busy && m->busy_since_ms && now - m->busy_since_ms > MAINT_STUCK_MS) {
+        log_warn("maintainer: job stuck %llus (lost completion?) - re-arming",
+                 (unsigned long long)((now - m->busy_since_ms) / 1000));
+        m->gen++;          /* invalidate any late completion of the stuck job */
+        m->busy = 0;
+        m->busy_since_ms = 0;
+        m->next_run_ms = now;
+    }
+    if (daemon_shutting_down() || m->busy) return;
     if (now < m->next_run_ms) return;
     m->busy = 1;
+    m->busy_since_ms = now;
     maint_job_t *job = calloc(1, sizeof(*job));
     if (!job) {
         m->busy = 0;
+        m->busy_since_ms = 0;
         m->next_run_ms = now + 60000ULL;
         return;
     }
     job->m = m;
+    job->gen = ++m->gen;
     if (loop_submit(m->loop, maintainer_work, maintainer_done, job) != 0) {
         free(job);
         m->busy = 0;
+        m->busy_since_ms = 0;
         m->next_run_ms = now + 60000ULL;
     }
 }

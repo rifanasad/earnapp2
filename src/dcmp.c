@@ -89,10 +89,21 @@ static long long now_ms(void)
     return (long long)time_ms();
 }
 
+/* Test hook: >= 0 overrides every /proc/loadavg read (deterministic r973 and
+ * telemetry tests on loaded machines, where real loadavg can exceed the
+ * threshold boundaries under test); < 0 (default) = read real /proc/loadavg. */
+static double g_load_override = -1.0;
+
+void dcmp_set_loadavg_override(double v) { g_load_override = v; }
+
 /* Read first double of /proc/loadavg; returns 0 on failure. */
 static int read_loadavg(double *out)
 {
     *out = 0;
+    if (g_load_override >= 0.0) {
+        *out = g_load_override;
+        return 1;
+    }
     FILE *f = fopen("/proc/loadavg", "r");
     if (!f)
         return 0;
