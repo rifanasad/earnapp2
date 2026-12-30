@@ -285,6 +285,7 @@ int main(int argc, char **argv)
     g_live_worker = w;
     signal(SIGINT, dcmp_on_signal);
     signal(SIGTERM, dcmp_on_signal);
+    signal(SIGPIPE, SIG_IGN); /* a write to a gate-closed socket must not kill us */
     log_info("dcmpd: live — gate %s:%d engine %s claims(cores=%d mem=%dMB gpu=%s); "
              "tokens from env %s/%s (never logged)",
              cfg.gate_host, cfg.gate_port, cfg.engine,

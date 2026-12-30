@@ -639,6 +639,10 @@ static int dcmp_ws_connect(void *vctx, const char *host, int port,
     dcmp_ws_ctx_t *c = (dcmp_ws_ctx_t *)vctx;
     if (!c || !host || !host[0] || port <= 0)
         return -1;
+    /* Tear down any stale connection first (reconnect after a drop) so we do
+     * not leak the old tls_conn/tls_ctx or overwrite a live socket. */
+    if (c->conn) { tls_close(c->conn); c->conn = NULL; }
+    if (c->ctx)  { tls_ctx_free(c->ctx); c->ctx = NULL; }
     c->ctx = tls_ctx_create(1, 0); /* verify hostname; DCMP uses no SPKI pins */
     if (!c->ctx)
         return -1;
@@ -748,11 +752,27 @@ static int dcmp_ws_recv(void *vctx, char *buf, size_t cap, int timeout_ms)
     buf_t pay;
     memset(&pay, 0, sizeof(pay));
     int r = ws_recv_frame(c->conn, &opcode, &pay, timeout_ms > 0 ? timeout_ms / 1000 : 0);
-    if (r > 0 && pay.data) {
-        if (opcode == 0x8) {           /* close frame */
-            buf_free(&pay);
-            return -1;
+    /* CLOSE frame: ws_recv_frame surfaces it as opcode=0x8 with result possibly
+     * 0, so the opcode MUST be checked before the r>0 data branch. Log the
+     * reason (WS close payload = 2-byte code + optional text), then tear down
+     * so is_open() goes false and the worker reconnects instead of sitting on a
+     * dead socket until TCP gives up ~30s later. */
+    if (opcode == 0x8) {
+        if (pay.len >= 2) {
+            unsigned code = ((unsigned)pay.data[0] << 8) | pay.data[1];
+            int rlen = (int)(pay.len > 2 ? pay.len - 2 : 0);
+            log_info("dcmp: gate CLOSE code=%u reason='%.*s'", code, rlen,
+                     rlen > 0 ? (const char *)pay.data + 2 : "");
+        } else {
+            log_info("dcmp: gate CLOSE (empty payload)");
         }
+        if (pay.data)
+            buf_free(&pay);
+        tls_close(c->conn);
+        c->conn = NULL;
+        return -1;
+    }
+    if (r > 0 && pay.data) {
         /* ws_recv_frame returns a status flag (1 = data message), NOT the byte
          * count; the true payload length lives in pay.len. Copying `r` bytes
          * truncated every inbound message to its first byte. */
@@ -764,8 +784,14 @@ static int dcmp_ws_recv(void *vctx, char *buf, size_t cap, int timeout_ms)
     }
     if (pay.data)
         buf_free(&pay);
-    /* r == 0 or -2 (idle timeout) => 0; other negative => error/disconnect */
-    return (r < 0 && r != -2) ? -1 : 0;
+    if (r < 0 && r != -2) {
+        /* Network/protocol error: tear down so is_open() goes false and the
+         * next cycle reconnects (rather than recv-storming a dead socket). */
+        tls_close(c->conn);
+        c->conn = NULL;
+        return -1;
+    }
+    return 0; /* r == 0 or -2 (idle timeout) => keep waiting */
 }
 
 static int dcmp_ws_is_open(void *vctx)
@@ -1090,10 +1116,25 @@ int dcmp_worker_step(dcmp_worker_t *w, int timeout_ms)
         return 0;
     long long now = now_ms();
 
+    /* Reconnect backoff gate — checked unconditionally. Nesting it under !open
+     * let a dead-but-non-NULL socket skip it, causing a recv-storm hot loop
+     * (~2400 "disconnected" logs/sec observed live). Sleep in <=timeout_ms
+     * slices: no busy-wait during backoff, loop stays responsive to stop_flag. */
+    if (w->state == DCMP_ST_BACKOFF) {
+        long long rem = w->backoff_until - now;
+        if (rem > 0) {
+            long long slice = (timeout_ms > 0 && rem < timeout_ms) ? rem : timeout_ms;
+            if (slice < 0)
+                slice = 0;
+            struct timespec ts = { (time_t)(slice / 1000),
+                                   (long)(slice % 1000) * 1000000L };
+            nanosleep(&ts, NULL);
+            return 0;
+        }
+    }
+
     int open = w->tr.is_open && w->tr.ctx && w->tr.is_open(w->tr.ctx);
     if (!open) {
-        if (w->state == DCMP_ST_BACKOFF && now < w->backoff_until)
-            return 0;
         const char *sdk_env = w->cfg.sdk_token_env[0] ? w->cfg.sdk_token_env : "DCMP_SDK_TOKEN";
         const char *dcmp_env = w->cfg.dcmp_token_env[0] ? w->cfg.dcmp_token_env : "DCMP_TOKEN";
         const char *sdk = getenv(sdk_env);

@@ -13,6 +13,8 @@ new_node_urls.txt
 wait_for_linked.txt
 consent
 oldcid
+dcmp_uuid
+dcmp_live.log
 *.log
 *.bak
 
