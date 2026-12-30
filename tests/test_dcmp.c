@@ -157,21 +157,37 @@ static void test_builders(void)
     char m[4096];
     int n = dcmp_msg_register(m, sizeof(m), &c, &t);
     CHECK(n > 0, "register built (%d bytes)", n);
-    CHECK(strstr(m, "\"type\":\"register\"") != NULL, "register has type");
+    CHECK(strstr(m, "\"type\":\"REGISTER\"") != NULL, "register has type REGISTER");
     CHECK(strstr(m, "test-uuid-1") != NULL, "register has uuid");
-    CHECK(strstr(m, "dev\\\"quoted") != NULL, "register escapes quotes in device_id");
+    CHECK(strstr(m, "\"sdk_version\":\"1.9.72\"") != NULL, "register has sdk_version");
     CHECK(strstr(m, "SENTINEL") == NULL, "register leaks no token");
-    /* built register must be valid JSON and round-trip the escaped id */
+    /* built register must be valid JSON with the nested payload schema */
     json_value_t *v = json_parse(m);
     CHECK(v != NULL, "register is valid JSON");
     if (v) {
-        const char *d = json_get_string(v, "device_id");
-        CHECK(d && strcmp(d, "dev\"quoted") == 0, "device_id JSON round-trip");
-        json_value_t *caps = json_get_object(v, "capabilities");
-        CHECK(caps != NULL, "register has capabilities object");
-        if (caps) {
-            CHECK(json_get_int(caps, "cpu_cores") == c.claim_cpu_cores,
-                  "capabilities.cpu_cores present");
+        const char *ty = json_get_string(v, "type");
+        CHECK(ty && strcmp(ty, "REGISTER") == 0, "register type is REGISTER");
+        json_value_t *payload = json_get_object(v, "payload");
+        CHECK(payload != NULL, "register has payload object");
+        if (payload) {
+            json_value_t *ident = json_get_object(payload, "identity");
+            CHECK(ident != NULL, "payload has identity object");
+            if (ident) {
+                const char *u = json_get_string(ident, "uuid");
+                CHECK(u && strcmp(u, "test-uuid-1") == 0, "identity.uuid round-trip");
+                const char *k = json_get_string(ident, "key");
+                CHECK(k && strlen(k) == 43, "identity.key is 43-char base64url");
+            }
+            json_value_t *caps = json_get_object(payload, "capabilities");
+            CHECK(caps != NULL, "payload has capabilities object");
+            if (caps)
+                CHECK(json_get_int(caps, "max_batch_size") == 8,
+                      "capabilities.max_batch_size");
+            json_value_t *hw = json_get_object(payload, "hardware");
+            CHECK(hw != NULL, "payload has hardware object");
+            if (hw)
+                CHECK(json_get_int(hw, "cpu_cores") == c.claim_cpu_cores,
+                      "hardware.cpu_cores present");
         }
         json_free(v);
     }
@@ -310,7 +326,7 @@ static void test_state_machine(void)
 
     dcmp_worker_run(w, 4);
     CHECK(dcmp_worker_state(w) == DCMP_ST_ACTIVE, "reaches ACTIVE after register_ack");
-    CHECK(strstr(mk.log, "\"type\":\"register\"") != NULL, "register sent");
+    CHECK(strstr(mk.log, "\"type\":\"REGISTER\"") != NULL, "register sent");
     CHECK(strstr(mk.log, "job-001") != NULL, "task processed -> mock result sent");
     CHECK(strstr(mk.log, "\"mock\":true") != NULL, "result labeled mock");
     CHECK(strstr(mk.log, "SENTINEL") == NULL, "no token leak in traffic");
@@ -323,7 +339,7 @@ static void test_state_machine(void)
     script_default(&mk);
     w = dcmp_worker_new(&c, &tr);
     dcmp_worker_run(w, 4);
-    CHECK(strstr(mk.log, "\"type\":\"register\"") != NULL, "r973: still registers");
+    CHECK(strstr(mk.log, "\"type\":\"REGISTER\"") != NULL, "r973: still registers");
     CHECK(strstr(mk.log, "\"type\":\"task_result\"") == NULL,
           "r973: task refused (no task_result sent)");
     CHECK(strstr(mk.log, "\"cmd\":\"task\"") != NULL, "r973: refusal acked");
