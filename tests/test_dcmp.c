@@ -211,8 +211,12 @@ static void test_builders(void)
               strstr(m, "\"power_watts\""),
           "telemetry has all 5 official fields");
 
-    n = dcmp_msg_heartbeat(m, sizeof(m), "u-1");
-    CHECK(n > 0 && strstr(m, "\"type\":\"heartbeat\""), "heartbeat built");
+    n = dcmp_msg_heartbeat(m, sizeof(m), &t);
+    CHECK(n > 0 && strstr(m, "\"type\":\"HEARTBEAT\"") != NULL,
+          "heartbeat built (envelope, UPPERCASE type)");
+    CHECK(strstr(m, "\"payload\"") != NULL && strstr(m, "\"metrics\"") != NULL &&
+              strstr(m, "\"rt_state\"") != NULL && strstr(m, "\"status\":\"idle\"") != NULL,
+          "heartbeat envelope carries payload/metrics/rt_state/status");
 
     n = dcmp_msg_ack(m, sizeof(m), "cancel_task", "job-9");
     CHECK(n > 0 && strstr(m, "\"cmd\":\"cancel_task\"") && strstr(m, "job-9"),

@@ -162,7 +162,7 @@ int dcmp_msg_task_result(char *buf, size_t cap, const char *job_id,
                          const char *status, const char *output_json,
                          const char *engine);
 int dcmp_msg_telemetry(char *buf, size_t cap, const dcmp_telemetry_t *t);
-int dcmp_msg_heartbeat(char *buf, size_t cap, const char *uuid);
+int dcmp_msg_heartbeat(char *buf, size_t cap, const dcmp_telemetry_t *t);
 int dcmp_msg_ack(char *buf, size_t cap, const char *type, const char *job_id);
 
 /* Inbound parse: extracts "type" (into type_out) and, for tasks, job_id.

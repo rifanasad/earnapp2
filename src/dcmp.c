@@ -550,16 +550,37 @@ int dcmp_msg_telemetry(char *buf, size_t cap, const dcmp_telemetry_t *t)
     return (n > 0 && (size_t)n < cap) ? n : -1;
 }
 
-int dcmp_msg_heartbeat(char *buf, size_t cap, const char *uuid)
+/*
+ * HEARTBEAT — envelope format captured from the official SDK (post-registration).
+ * The gate expects {id, payload:{...}, timestamp, type:"HEARTBEAT"} with cpu/memory
+ * metrics folded into the payload. A flat lowercase {"type":"heartbeat"} is NOT
+ * recognised: the gate then closes the session as "not-registered" (code 4001)
+ * after its idle grace period. Shares are 1.0 and status "idle" while no task runs.
+ */
+int dcmp_msg_heartbeat(char *buf, size_t cap, const dcmp_telemetry_t *t)
 {
-    if (!buf)
+    if (!buf || !t)
         return -1;
-    char eu[192];
-    if (json_escape_into(eu, sizeof(eu), uuid ? uuid : "") < 0)
-        return -1;
+    char mid[40];
+    dcmp_uuid_v4(mid);
+    unsigned long long ts = (unsigned long long)now_ms();
     int n = snprintf(buf, cap,
-        "{\"type\":\"heartbeat\",\"uuid\":\"%s\",\"ts\":%llu}",
-        eu, (unsigned long long)now_ms());
+        "{\"id\":\"%s\",\"payload\":{"
+          "\"gpu_memory_free_mb\":%ld,\"gpu_memory_total_mb\":%ld,"
+          "\"loaded_models\":[],"
+          "\"metrics\":{\"cpu_usage\":%.2f,\"memory_usage\":%.2f},"
+          "\"resource\":{\"cpu_share\":1.0,\"gpu_share\":1.0,"
+            "\"memory_busy\":false,\"reason\":\"idle\"},"
+          "\"rt_state\":{\"accepting\":true,\"batch_queued\":0,\"contract\":false,"
+            "\"pools\":[],\"rt_queued\":0,\"running\":null},"
+          "\"status\":\"idle\""
+        "},"
+        "\"timestamp\":%llu,"
+        "\"type\":\"HEARTBEAT\"}",
+        mid,
+        (long)t->gpu_mem_mb, (long)t->gpu_mem_mb,
+        t->cpu_usage, t->mem_usage,
+        ts);
     return (n > 0 && (size_t)n < cap) ? n : -1;
 }
 
@@ -1075,6 +1096,16 @@ static void w_handle_inbound(dcmp_worker_t *w, const char *msg)
                  w->device_id[0] ? w->device_id : "(none)",
                  w->session_token[0] ? "ok" : "(none)", w->hb_interval_ms);
         w_redeliver(w);
+        /* The SDK fires a HEARTBEAT ~200ms after registration; mirror it so the
+         * gate sees a valid post-registration frame immediately (else it closes
+         * the session as "not-registered" after its idle grace period). */
+        {
+            dcmp_telemetry_t t;
+            dcmp_sample_telemetry(&w->cfg, &t);
+            char hb[640];
+            if (dcmp_msg_heartbeat(hb, sizeof(hb), &t) > 0 && w_send(w, hb) == 0)
+                w->last_hb = now_ms();
+        }
     } else if (strcmp(type, "session_spec") == 0) {
         json_value_t *v = json_parse(msg);
         if (v) {
@@ -1176,22 +1207,21 @@ int dcmp_worker_step(dcmp_worker_t *w, int timeout_ms)
         log_warn("dcmp: disconnected; backing off %d ms", DCMP_BACKOFF_MS);
     }
 
-    /* periodic heartbeat + telemetry */
+    /* Periodic HEARTBEAT (envelope, metrics folded in — matches the captured SDK).
+     * The server's heartbeat_interval_ms from REGISTER_ACK wins over the config
+     * default. No separate "usage" message: the SDK carries cpu/memory metrics
+     * inside the HEARTBEAT payload, and a flat "usage" frame is not recognised. */
     now = now_ms();
-    if (w->cfg.heartbeat_interval_s > 0 &&
-        now - w->last_hb >= (long long)w->cfg.heartbeat_interval_s * 1000) {
-        char hb[256];
-        if (dcmp_msg_heartbeat(hb, sizeof(hb), w->cfg.uuid) > 0 && w_send(w, hb) == 0)
-            w->last_hb = now;
-    }
-    if (w->cfg.telemetry_interval_s > 0 &&
-        now - w->last_tel >= (long long)w->cfg.telemetry_interval_s * 1000) {
+    long long hb_ms = w->hb_interval_ms > 0
+                          ? w->hb_interval_ms
+                          : (long long)w->cfg.heartbeat_interval_s * 1000;
+    if (hb_ms > 0 && now - w->last_hb >= hb_ms) {
         dcmp_telemetry_t t;
         dcmp_sample_telemetry(&w->cfg, &t);
-        char m[512];
-        if (dcmp_msg_telemetry(m, sizeof(m), &t) > 0 && w_send(w, m) == 0) {
-            w->last_tel = now;
-            log_debug("dcmp: usage sent cpu=%.1f%% mem=%.1f%%", t.cpu_usage, t.mem_usage);
+        char hb[640];
+        if (dcmp_msg_heartbeat(hb, sizeof(hb), &t) > 0 && w_send(w, hb) == 0) {
+            w->last_hb = now;
+            log_debug("dcmp: HEARTBEAT sent cpu=%.1f%% mem=%.1f%%", t.cpu_usage, t.mem_usage);
         }
     }
     return 0;
@@ -1340,7 +1370,7 @@ int dcmp_self_test(const dcmp_config_t *cfg, char *report, size_t cap)
         if (strstr(m, "SENTINEL")) leak = 1;
         dcmp_msg_telemetry(m, sizeof(m), &t);
         if (strstr(m, "SENTINEL")) leak = 1;
-        dcmp_msg_heartbeat(m, sizeof(m), tc.uuid);
+        dcmp_msg_heartbeat(m, sizeof(m), &t);
         if (strstr(m, "SENTINEL")) leak = 1;
         dcmp_msg_ack(m, sizeof(m), "task", "j");
         if (strstr(m, "SENTINEL")) leak = 1;
