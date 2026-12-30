@@ -753,7 +753,10 @@ static int dcmp_ws_recv(void *vctx, char *buf, size_t cap, int timeout_ms)
             buf_free(&pay);
             return -1;
         }
-        size_t copy = ((size_t)r < cap - 1) ? (size_t)r : cap - 1;
+        /* ws_recv_frame returns a status flag (1 = data message), NOT the byte
+         * count; the true payload length lives in pay.len. Copying `r` bytes
+         * truncated every inbound message to its first byte. */
+        size_t copy = (pay.len < cap - 1) ? pay.len : cap - 1;
         memcpy(buf, pay.data, copy);
         buf[copy] = '\0';
         buf_free(&pay);
@@ -857,6 +860,9 @@ struct dcmp_worker {
     long long last_tel;
     int spec_rev;
     char pool[128];
+    char device_id[128];      /* server-assigned (REGISTER_ACK payload.device_id) */
+    char session_token[128];  /* session credential (REGISTER_ACK) — never logged */
+    long long hb_interval_ms; /* server-configured heartbeat interval (0 = default) */
     long long tasks_seen;
     long long results_sent;
     long long results_buffered_total;
@@ -1016,9 +1022,32 @@ static void w_handle_inbound(dcmp_worker_t *w, const char *msg)
         log_warn("dcmp: malformed inbound message ignored");
         return;
     }
-    if (strcmp(type, "register_ack") == 0) {
+    if (strcmp(type, "register_ack") == 0 || strcmp(type, "REGISTER_ACK") == 0) {
+        /* The gate assigns device_id + session_token in payload (captured live).
+         * Store both; the session_token is a credential — never log its value. */
+        json_value_t *v = json_parse(msg);
+        if (v) {
+            json_value_t *payload = json_get_object(v, "payload");
+            if (!payload)
+                payload = v; /* tolerate a flat (top-level) ack too */
+            const char *dev = json_get_string(payload, "device_id");
+            const char *tok = json_get_string(payload, "session_token");
+            if (dev && dev[0])
+                cfg_set(w->device_id, sizeof(w->device_id), dev);
+            if (tok && tok[0])
+                cfg_set(w->session_token, sizeof(w->session_token), tok);
+            json_value_t *cfgy = json_get_object(payload, "config");
+            if (cfgy) {
+                long long hb = json_get_int(cfgy, "heartbeat_interval_ms");
+                if (hb > 0)
+                    w->hb_interval_ms = hb;
+            }
+            json_free(v);
+        }
         w->state = DCMP_ST_ACTIVE;
-        log_info("dcmp: register_ack — entering task loop");
+        log_info("dcmp: REGISTER_ACK — device=%s session=%s hb=%lldms, entering task loop",
+                 w->device_id[0] ? w->device_id : "(none)",
+                 w->session_token[0] ? "ok" : "(none)", w->hb_interval_ms);
         w_redeliver(w);
     } else if (strcmp(type, "session_spec") == 0) {
         json_value_t *v = json_parse(msg);
@@ -1098,6 +1127,7 @@ int dcmp_worker_step(dcmp_worker_t *w, int timeout_ms)
     int r = w->tr.recv_msg ? w->tr.recv_msg(w->tr.ctx, msg, sizeof(msg) - 1, timeout_ms) : 0;
     if (r > 0) {
         msg[r] = '\0';
+        log_debug("dcmp: << raw inbound: %s", msg);
         w_handle_inbound(w, msg);
     } else if (r < 0) {
         w->state = DCMP_ST_BACKOFF;
