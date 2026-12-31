@@ -538,6 +538,19 @@ int proxy_pool_verify_exit_geo(proxy_pool_t *pool, uint64_t deadline_ms) {
             } else {
                 log_debug("Proxy %s:%u exit verified %s (%s)", p->host, p->port, ip, cc);
             }
+        } else if (allowlist && p->geo_ok) {
+            /* Host-IP fallback: the robust batch filter already confirmed this
+             * proxy's host IP (or provider metadata) sits in the allowed country
+             * before this pass ran. For direct proxies the host IP IS the exit
+             * EarnApp sees, so a flaky through-proxy exit echo (ip-api rate
+             * limit, transient timeout) must not false-drop a genuinely allowed
+             * exit — that starvation was emptying the fleet. A chained relay
+             * whose real exit differs is still caught by EarnApp's own gate.
+             * Truly unverified exits (no geo_ok) keep the fail-closed drop. */
+            log_info("Proxy %s:%u exit echo unverifiable but host-IP verified "
+                     "in %s — kept (best-effort)",
+                     p->host, p->port, g_only_country);
+            /* alive stays 1; exit_verified stays 0 (exit not independently re-confirmed) */
         } else if (allowlist) {
             /* Fail-closed under allow-list: an unverifiable exit cannot be
              * proven to sit in the required country. */
