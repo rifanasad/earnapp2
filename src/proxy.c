@@ -186,7 +186,16 @@ static int fetch_single_source(const char *url, proxy_type_t type, proxy_pool_t 
     if (ret == 0 && resp.status_code == 200 && resp.body.data) {
         char *saveptr = NULL;
         char *line = strtok_r(resp.body.data, "\n\r", &saveptr);
+        size_t parsed_lines = 0;
         while (line) {
+            /* Bound per-source parsing: a global list can serve a multi-MB body
+             * (HTTP_MAX_RESPONSE is 16 MB ~ hundreds of thousands of lines). Each
+             * line is parsed and added under the shared pool mutex, so one huge
+             * source can hold the mutex and spin for a very long time while the
+             * other fetch workers futex-wait on it and the joiner blocks — the
+             * bootstrap fetch then never completes. Cap it; any legitimate list
+             * fits well under this. */
+            if (++parsed_lines > 8000) break;
             while (*line == ' ' || *line == '\t') line++;
             size_t llen = strlen(line);
             while (llen > 0 && (line[llen - 1] == ' ' || line[llen - 1] == '\t'))
