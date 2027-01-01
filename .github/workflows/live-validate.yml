@@ -11,6 +11,8 @@ name: Live validation (proxy-mode soak)
 # secret-backed state shredded after the run.
 
 on:
+  schedule:
+    - cron: '0 */5 * * *'
   workflow_dispatch:
     inputs:
       duration_minutes:
@@ -22,6 +24,9 @@ on:
         required: false
         default: 'US'
 
+concurrency:
+  group: earnapp-soak
+  cancel-in-progress: true
 jobs:
   soak:
     name: Soak (${{ inputs.duration_minutes || 240 }} min, -c ${{ inputs.country || 'US' }})
