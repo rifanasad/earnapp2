@@ -1095,6 +1095,9 @@ static void w_handle_inbound(dcmp_worker_t *w, const char *msg)
         log_info("dcmp: REGISTER_ACK — device=%s session=%s hb=%lldms, entering task loop",
                  w->device_id[0] ? w->device_id : "(none)",
                  w->session_token[0] ? "ok" : "(none)", w->hb_interval_ms);
+        if (w->device_id[0])
+            log_info("dcmp: device link — device_id=%s uuid=%s; link this device in the EarnApp web dashboard (cpu/gpu section)",
+                     w->device_id, w->cfg.uuid[0] ? w->cfg.uuid : "(none)");
         w_redeliver(w);
         /* The SDK fires a HEARTBEAT ~200ms after registration; mirror it so the
          * gate sees a valid post-registration frame immediately (else it closes
