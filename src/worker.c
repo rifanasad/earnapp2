@@ -1886,6 +1886,9 @@ static void maintainer_work(void *arg) {
                  * (fail-closed; exit IP can differ from the proxy host IP). */
                 if (proxy_only_country_active())
                     proxy_pool_verify_exit_geo(&cand, time_ms() + 60000ULL);
+                /* EarnApp quality gate: drop exits EarnApp would flag
+                 * (vpn/dch/cdn/blacklist) regardless of country. */
+                proxy_pool_filter_earnapp_quality(&cand, time_ms() + 60000ULL);
                 if (!daemon_shutting_down()) {
                     pthread_mutex_lock(&g_proxy_list_mutex);
                     /* Persist every successful background fill (first fill or
@@ -1930,6 +1933,7 @@ static void maintainer_work(void *arg) {
             proxy_pool_filter_countries(&fresh);
             if (proxy_only_country_active())
                 proxy_pool_verify_exit_geo(&fresh, time_ms() + 45000ULL);
+            proxy_pool_filter_earnapp_quality(&fresh, time_ms() + 45000ULL);
             if (!daemon_shutting_down()) {
                 pthread_mutex_lock(&g_proxy_list_mutex);
                 for (size_t i = 0; i < fresh.count; i++) {

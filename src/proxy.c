@@ -578,6 +578,58 @@ int proxy_pool_verify_exit_geo(proxy_pool_t *pool, uint64_t deadline_ms) {
     return dropped;
 }
 
+/* ===== EarnApp IP quality gate =====
+ * EarnApp rejects exits it rates as datacenter / VPN / CDN / blacklisted
+ * (ip_blocked != false). The daemon used to burn tunnels on every alive proxy,
+ * so most connections were declined (ip_quality.vpn / ip_type.dch) and the
+ * fleet churned without earning. This gate asks EarnApp's own public check
+ * (earnapp.com/dashboard/api/check_ip/<ip>) for each survivor's exit IP and
+ * keeps only the ones EarnApp classifies clean (~30% of free lists). Fail-OPEN
+ * on API error / timeout so a transient EarnApp or rate-limit outage never
+ * empties the pool. */
+static int earnapp_ip_verdict(const char *ip, uint64_t deadline_ms) {
+    if (!ip || !ip[0]) return -1;
+    char path[160];
+    snprintf(path, sizeof(path), "/dashboard/api/check_ip/%s", ip);
+    buf_t body;
+    if (buf_init(&body, 256) != 0) return -1;
+    int verdict = -1;
+    int rc = https_get_deadline("earnapp.com", 443, path, &body, deadline_ms);
+    if (rc == 0 && body.data && body.len > 0) {
+        char tmp[256];
+        size_t n = body.len < sizeof(tmp) - 1 ? body.len : sizeof(tmp) - 1;
+        memcpy(tmp, body.data, n);
+        tmp[n] = '\0';
+        if (strstr(tmp, "\"ip_blocked\":false") || strstr(tmp, "\"ip_blocked\": false"))
+            verdict = 1;              /* clean: EarnApp accepts this exit */
+        else if (strstr(tmp, "ip_blocked"))
+            verdict = 0;              /* flagged: vpn/dch/cdn/blacklist */
+    }
+    buf_free(&body);
+    return verdict;
+}
+
+int proxy_pool_filter_earnapp_quality(proxy_pool_t *pool, uint64_t deadline_ms) {
+    if (!pool || !pool->proxies) return 0;
+    int kept = 0, dropped = 0, apierr = 0;
+    for (size_t i = 0; i < pool->count; i++) {
+        proxy_t *p = &pool->proxies[i];
+        if (!p->alive || p->banned) continue;
+        uint64_t now = time_ms();
+        if (deadline_ms && now >= deadline_ms) break;
+        uint64_t call_dl = now + 15000ULL;           /* per-call cap */
+        if (deadline_ms && call_dl > deadline_ms) call_dl = deadline_ms;
+        const char *ip = p->exit_ip[0] ? p->exit_ip : p->host;
+        int v = earnapp_ip_verdict(ip, call_dl);
+        if (v == 1) kept++;
+        else if (v == 0) { p->alive = 0; dropped++; } /* EarnApp would decline */
+        else { kept++; apierr++; }                    /* fail-open on API error */
+    }
+    log_info("EarnApp quality gate: clean=%d flagged_dropped=%d api_err_kept=%d",
+             kept, dropped, apierr);
+    return dropped;
+}
+
 /* Best-effort country targeting for source URLs. When an allow-list is active,
  * rewrite the source families that accept a country filter (proxyscrape
  * country=all, geonode/proxy-list.download/hproxy country=) so the fetch

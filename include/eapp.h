@@ -669,6 +669,10 @@ void proxy_set_exit_geo_test_hook(proxy_exit_geo_fn fn);
  * Otherwise best-effort: records exit_ip, drops positively-known blocked exits,
  * keeps unverifiable ones. Returns the number dropped. */
 int  proxy_pool_verify_exit_geo(proxy_pool_t *pool, uint64_t deadline_ms);
+/* EarnApp IP quality gate: drop proxies whose exit IP EarnApp's public
+ * check_ip API flags (vpn/dch/cdn/blacklist). Fail-open on API error. Call
+ * after the geo filter. Returns the number dropped. */
+int  proxy_pool_filter_earnapp_quality(proxy_pool_t *pool, uint64_t deadline_ms);
 int  proxy_country_blocked(const char *cc);    /* EarnApp suspended/restricted regions */
 
 /* ===== Proxy pool ===== */
