@@ -1199,7 +1199,15 @@ int dcmp_worker_step(dcmp_worker_t *w, int timeout_ms)
     int r = w->tr.recv_msg ? w->tr.recv_msg(w->tr.ctx, msg, sizeof(msg) - 1, timeout_ms) : 0;
     if (r > 0) {
         msg[r] = '\0';
-        log_debug("dcmp: << raw inbound: %s", msg);
+        /* Hygiene: server-assigned session credential never logged (only "session=ok"). */
+        char redacted[DCMP_MSG_CAP];
+        snprintf(redacted, sizeof(redacted), "%s", msg);
+        char *st = strstr(redacted, "\"session_token\":\"");
+        if (st) {
+            st += strlen("\"session_token\":\"");
+            while (*st && *st != '"') *st++ = '*';
+        }
+        log_debug("dcmp: << raw inbound: %s", redacted);
         w_handle_inbound(w, msg);
     } else if (r < 0) {
         w->state = DCMP_ST_BACKOFF;
